@@ -29,6 +29,12 @@ func Load(path string) (Config, error) {
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("config: parsing %s: %w", path, err)
 	}
+	for i := range cfg.Pairs {
+		if cfg.Pairs[i].ICloudPath == "" {
+			cfg.Pairs[i].ICloudPath = cfg.Pairs[i].RemotePath
+		}
+		cfg.Pairs[i].RemotePath = ""
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, fmt.Errorf("config: %s: %w", path, err)

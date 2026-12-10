@@ -21,6 +21,7 @@ type Record struct {
 	RemoteModified time.Time `json:"remote_modified"`
 	RemoteETag     string    `json:"remote_etag,omitempty"`
 	LastSyncedAt   time.Time `json:"last_synced_at"`
+	IsDir          bool      `json:"is_dir,omitempty"`
 }
 
 // ErrNotFound is returned by Get when no record exists for a pair+path.
@@ -38,7 +39,10 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("stateindex: creating state dir: %w", err)
 	}
-	db, err := bolt.Open(path, 0o600, nil)
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: 2 * time.Second})
+	if errors.Is(err, bolt.ErrTimeout) {
+		return nil, fmt.Errorf("stateindex: %s is in use by another iSync process", path)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("stateindex: opening %s: %w", path, err)
 	}

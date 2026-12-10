@@ -36,7 +36,12 @@ type Pair struct {
 	ICloudPath string `toml:"icloud_path"`
 	LocalPath  string `toml:"local_path"`
 	Enabled    bool   `toml:"enabled"`
-	RemotePath string `toml:"remote_path"`
+	// IncludeHidden syncs dot-files and dot-folders (e.g. an Obsidian
+	// vault's .obsidian settings). Off by default.
+	IncludeHidden bool `toml:"include_hidden,omitempty"`
+	// RemotePath is a legacy duplicate of ICloudPath written by early
+	// versions; it is read but no longer written.
+	RemotePath string `toml:"remote_path,omitempty"`
 }
 
 // Config is the root TOML document shape.

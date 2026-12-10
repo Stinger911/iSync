@@ -12,17 +12,22 @@ import (
 // Status is a snapshot of the daemon's health and per-pair progress.
 // It is written atomically to a status file the CLI reads.
 type Status struct {
-	UpdatedAt    time.Time           `json:"updated_at"`
-	Healthy      bool                `json:"healthy"`
-	Message      string              `json:"message,omitempty"`
+	UpdatedAt    time.Time             `json:"updated_at"`
+	Healthy      bool                  `json:"healthy"`
+	Message      string                `json:"message,omitempty"`
+	PID          int                   `json:"pid,omitempty"`
 	PairStatuses map[string]PairStatus `json:"pairs"`
 }
 
 // PairStatus captures one pair's most recent sync result.
 type PairStatus struct {
-	LastSyncAt time.Time `json:"last_sync_at,omitempty"`
-	OK         bool      `json:"ok"`
-	Error      string    `json:"error,omitempty"`
+	LastSyncAt    time.Time `json:"last_sync_at,omitempty"`    // last pass without a pass-level error
+	LastAttemptAt time.Time `json:"last_attempt_at,omitempty"` // last pass, successful or not
+	OK            bool      `json:"ok"`
+	Error         string    `json:"error,omitempty"`
+	Summary       string    `json:"summary,omitempty"` // what the last pass did
+	Skipped       []string  `json:"skipped,omitempty"` // e.g. files over max_file_size
+	PathErrors    []string  `json:"path_errors,omitempty"`
 }
 
 // StatusStore writes the daemon status snapshot atomically and re-reads it.
@@ -77,6 +82,9 @@ func (s *StatusStore) Read() (Status, error) {
 // DefaultStatusPath returns the standard status file path under the user's
 // runtime directory, falling back to ~/.local/share/isync/status.json.
 func DefaultStatusPath() (string, error) {
+	if p := os.Getenv("ISYNC_STATUS_PATH"); p != "" {
+		return p, nil
+	}
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
 		return filepath.Join(runtimeDir, "isync", "status.json"), nil
 	}

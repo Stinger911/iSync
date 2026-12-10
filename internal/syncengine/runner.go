@@ -3,11 +3,15 @@ package syncengine
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,28 +19,38 @@ import (
 	"github.com/Stinger911/iSync/internal/stateindex"
 )
 
-// Runner performs one sync pass for a folder pair: scan local and remote,
-// diff against the last-known state, apply decisions, and update the state
-// index. It is the I/O-wiring counterpart to the pure Diff function.
-type Runner struct {
-	client      Client
-	state       *stateindex.Store
-	trash       Trash
-	maxFileSize int64
-	hasher      func(string) (string, error)
-}
-
-// Client is the narrow remote API surface the runner needs.
+// Client is the remote API surface the runner needs.
 type Client interface {
 	List(ctx context.Context, session apiclient.Session, path string) ([]apiclient.Item, error)
 	Fetch(ctx context.Context, session apiclient.Session, path string) (io.ReadCloser, error)
-	Upload(ctx context.Context, session apiclient.Session, path string, content io.Reader, size int64) error
+	Upload(ctx context.Context, session apiclient.Session, path string, content io.Reader, size int64, modTime time.Time) (apiclient.Item, error)
+	Mkdir(ctx context.Context, session apiclient.Session, path string) error
 	Delete(ctx context.Context, session apiclient.Session, path string) error
 }
 
 // Trash abstracts the quarantine manager for the runner.
 type Trash interface {
 	Move(relPath, src string) (string, error)
+}
+
+// ErrMassDelete is returned when a pass would delete an implausibly large
+// share of the synced files, which usually means one side was misread
+// (unmounted disk, API glitch) rather than a real mass deletion.
+var ErrMassDelete = errors.New("syncengine: refusing a mass delete")
+
+// Runner performs one sync pass for a folder pair: scan local and remote,
+// diff against the last-known state, apply decisions, and update the state
+// index. It is the I/O-wiring counterpart to the pure Diff function.
+type Runner struct {
+	client          Client
+	state           *stateindex.Store
+	trash           Trash
+	maxFileSize     int64
+	hasher          func(string) (string, error)
+	dryRun          bool
+	allowMassDelete bool
+	includeHidden   bool
+	logf            func(string, ...any)
 }
 
 // Option configures a Runner.
@@ -47,6 +61,18 @@ func WithHasher(h func(string) (string, error)) Option {
 	return func(r *Runner) { r.hasher = h }
 }
 
+// WithDryRun makes SyncPair plan without changing anything.
+func WithDryRun(v bool) Option { return func(r *Runner) { r.dryRun = v } }
+
+// WithAllowMassDelete disables the mass-delete safety check.
+func WithAllowMassDelete(v bool) Option { return func(r *Runner) { r.allowMassDelete = v } }
+
+// WithIncludeHidden syncs dot-files and dot-directories (e.g. .obsidian).
+func WithIncludeHidden(v bool) Option { return func(r *Runner) { r.includeHidden = v } }
+
+// WithLogger receives one line per applied action.
+func WithLogger(fn func(string, ...any)) Option { return func(r *Runner) { r.logf = fn } }
+
 // NewRunner returns a Runner. maxFileSize <= 0 disables the size gate.
 func NewRunner(client Client, state *stateindex.Store, trash Trash, maxFileSize int64, opts ...Option) *Runner {
 	r := &Runner{
@@ -55,6 +81,7 @@ func NewRunner(client Client, state *stateindex.Store, trash Trash, maxFileSize 
 		trash:       trash,
 		maxFileSize: maxFileSize,
 		hasher:      hashFile,
+		logf:        func(string, ...any) {},
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -62,254 +89,655 @@ func NewRunner(client Client, state *stateindex.Store, trash Trash, maxFileSize 
 	return r
 }
 
-// SyncPair runs one full sync pass for the given pair and session.
-func (r *Runner) SyncPair(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session) error {
-	local, err := r.scanLocal(localRoot)
-	if err != nil {
-		return fmt.Errorf("syncengine: scanning local: %w", err)
-	}
-
-	remote, err := r.scanRemote(ctx, session, remoteRoot)
-	if err != nil {
-		return fmt.Errorf("syncengine: scanning remote: %w", err)
-	}
-
-	// Collect all paths: current local, current remote, and previously known.
-	paths := make(map[string]struct{})
-	for p := range local {
-		paths[p] = struct{}{}
-	}
-	for p := range remote {
-		paths[p] = struct{}{}
-	}
-	if err := r.state.ForEach(pairID, func(p string, _ stateindex.Record) error {
-		paths[p] = struct{}{}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("syncengine: enumerating state index: %w", err)
-	}
-
-	for p := range paths {
-		if skipPath(p) {
-			continue
-		}
-
-		priorIdx, _ := r.state.Get(pairID, p)
-		prior := Record{
-			LocalModified:  priorIdx.LocalModified,
-			LocalSize:      priorIdx.LocalSize,
-			LocalHash:      priorIdx.LocalHash,
-			RemoteModified: priorIdx.RemoteModified,
-			RemoteETag:     priorIdx.RemoteETag,
-			LastSyncedAt:   priorIdx.LastSyncedAt,
-		}
-		localObs := local[p]
-		remoteObs := remote[p]
-
-		// Hash fallback: if Diff needs a hash to decide a local change,
-		// compute it now.
-		if _, err := Diff(prior, localObs, remoteObs, p); errors.Is(err, ErrHashRequired) {
-			if localObs.Exists && !localObs.Modified.IsZero() {
-				hash, err := r.hasher(filepath.Join(localRoot, p))
-				if err != nil {
-					return fmt.Errorf("syncengine: hashing %q: %w", p, err)
-				}
-				localObs.Hash = hash
-			}
-		}
-
-		decision, err := Diff(prior, localObs, remoteObs, p)
-		if err != nil {
-			return fmt.Errorf("syncengine: diff %q: %w", p, err)
-		}
-
-		if decision.Action == ActionNoOp {
-			continue
-		}
-
-		if err := r.apply(ctx, pairID, localRoot, remoteRoot, session, p, decision, localObs, remoteObs); err != nil {
-			return fmt.Errorf("syncengine: applying %s to %q: %w", decision.Action, p, err)
-		}
-	}
-
-	return nil
+// PathError is a failure confined to one path; the pass continues.
+type PathError struct {
+	Path string
+	Err  error
 }
 
-func skipPath(p string) bool {
-	base := filepath.Base(p)
-	return strings.HasPrefix(base, ".")
+func (e PathError) Error() string { return e.Path + ": " + e.Err.Error() }
+
+// Report summarizes one pass.
+type Report struct {
+	Uploaded, Downloaded        int
+	DeletedLocal, DeletedRemote int
+	Conflicts                   int
+	DirsCreated, DirsRemoved    int
+	Recorded                    int
+	// Skipped lists files not synced by policy (e.g. over the size limit).
+	Skipped []string
+	// Planned lists every decision; in dry-run mode nothing was applied.
+	Planned []Decision
+	Errors  []PathError
+}
+
+// Changes counts applied transfers/deletions/folder changes.
+func (r Report) Changes() int {
+	return r.Uploaded + r.Downloaded + r.DeletedLocal + r.DeletedRemote + r.DirsCreated + r.DirsRemoved
+}
+
+func (r Report) String() string {
+	s := fmt.Sprintf("%d up, %d down, %d deleted locally, %d deleted in iCloud, %d conflicts, %d folders created, %d folders removed",
+		r.Uploaded, r.Downloaded, r.DeletedLocal, r.DeletedRemote, r.Conflicts, r.DirsCreated, r.DirsRemoved)
+	if len(r.Skipped) > 0 {
+		s += fmt.Sprintf(", %d skipped", len(r.Skipped))
+	}
+	if len(r.Errors) > 0 {
+		s += fmt.Sprintf(", %d errors", len(r.Errors))
+	}
+	return s
+}
+
+// Err folds per-path errors into one error (nil if none).
+func (r Report) Err() error {
+	if len(r.Errors) == 0 {
+		return nil
+	}
+	first := r.Errors[0]
+	if len(r.Errors) == 1 {
+		return first
+	}
+	return fmt.Errorf("%d paths failed; first: %w", len(r.Errors), first)
+}
+
+// fatal reports errors that make continuing the pass pointless.
+func fatal(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, apiclient.ErrSessionExpired) || errors.Is(err, apiclient.ErrInvalidCredentials)
+}
+
+// ignored reports whether a path component should never be synced.
+func (r *Runner) ignored(name string) bool {
+	if strings.HasSuffix(name, ".isync.tmp") || name == ".DS_Store" || strings.HasPrefix(name, "._") {
+		return true
+	}
+	return strings.HasPrefix(name, ".") && !r.includeHidden
+}
+
+func (r *Runner) ignoredPath(rel string) bool {
+	for _, part := range strings.Split(rel, "/") {
+		if r.ignored(part) {
+			return true
+		}
+	}
+	return false
+}
+
+type entry struct {
+	path          string
+	prior         Record
+	hasPrior      bool
+	priorIsDir    bool
+	local, remote Observation
+}
+
+// SyncPair runs one full sync pass for the given pair and session. Per-path
+// failures are collected in the report; the returned error is non-nil only
+// when the pass as a whole could not run (or was cut short).
+func (r *Runner) SyncPair(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session) (Report, error) {
+	var rep Report
+	remoteRoot = path.Clean("/" + remoteRoot)
+
+	local, err := r.scanLocal(localRoot)
+	if err != nil {
+		return rep, fmt.Errorf("syncengine: scanning local %s: %w", localRoot, err)
+	}
+	remote, err := r.scanRemote(ctx, session, remoteRoot)
+	if err != nil {
+		if errors.Is(err, apiclient.ErrNotFound) {
+			return rep, fmt.Errorf("syncengine: iCloud folder %s not found (check the path with `isync ls`): %w", remoteRoot, err)
+		}
+		return rep, fmt.Errorf("syncengine: scanning iCloud %s: %w", remoteRoot, err)
+	}
+
+	entries := map[string]*entry{}
+	get := func(p string) *entry {
+		e, ok := entries[p]
+		if !ok {
+			e = &entry{path: p}
+			entries[p] = e
+		}
+		return e
+	}
+	for p, o := range local {
+		get(p).local = o
+	}
+	for p, o := range remote {
+		get(p).remote = o
+	}
+	trackedFiles := 0
+	if err := r.state.ForEach(pairID, func(p string, rec stateindex.Record) error {
+		if r.ignoredPath(p) {
+			return nil
+		}
+		e := get(p)
+		e.hasPrior, e.priorIsDir = true, rec.IsDir
+		e.prior = Record{
+			LocalModified: rec.LocalModified, LocalSize: rec.LocalSize, LocalHash: rec.LocalHash,
+			RemoteModified: rec.RemoteModified, RemoteETag: rec.RemoteETag, LastSyncedAt: rec.LastSyncedAt,
+		}
+		if !rec.IsDir {
+			trackedFiles++
+		}
+		return nil
+	}); err != nil {
+		return rep, fmt.Errorf("syncengine: reading state index: %w", err)
+	}
+
+	paths := make([]string, 0, len(entries))
+	for p := range entries {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	// Plan file actions.
+	type planned struct {
+		e *entry
+		d Decision
+	}
+	var plan []planned
+	var dirs []*entry
+	deletes := 0
+	for _, p := range paths {
+		e := entries[p]
+		isDir := e.local.IsDir || e.remote.IsDir || (e.priorIsDir && !e.local.Exists && !e.remote.Exists)
+		if e.local.Exists && e.remote.Exists && e.local.IsDir != e.remote.IsDir {
+			rep.Errors = append(rep.Errors, PathError{p, errors.New("is a file on one side and a folder on the other; rename one of them")})
+			continue
+		}
+		if isDir {
+			dirs = append(dirs, e)
+			continue
+		}
+		if e.priorIsDir {
+			e.prior, e.hasPrior = Record{}, false // was a folder, now a file
+		}
+		d, err := Diff(e.prior, e.local, e.remote, p)
+		if errors.Is(err, ErrHashRequired) {
+			h, herr := r.hasher(r.localPath(localRoot, p))
+			if herr != nil {
+				rep.Errors = append(rep.Errors, PathError{p, herr})
+				continue
+			}
+			e.local.Hash = h
+			d, err = Diff(e.prior, e.local, e.remote, p)
+		}
+		if err != nil {
+			rep.Errors = append(rep.Errors, PathError{p, err})
+			continue
+		}
+		if d.Action == ActionNoOp {
+			if !e.local.Exists && !e.remote.Exists && e.hasPrior && !r.dryRun {
+				_ = r.state.Delete(pairID, p)
+			}
+			continue
+		}
+		if d.Action == ActionDeleteLocal || d.Action == ActionDeleteRemote {
+			deletes++
+		}
+		plan = append(plan, planned{e, d})
+		rep.Planned = append(rep.Planned, d)
+	}
+
+	if !r.allowMassDelete && deletes > 0 &&
+		((trackedFiles >= 10 && deletes*2 > trackedFiles) || (trackedFiles >= 3 && deletes == trackedFiles)) {
+		return rep, fmt.Errorf("%w: %d of %d synced files would be deleted; if that is intended, run `isync sync --allow-mass-delete`", ErrMassDelete, deletes, trackedFiles)
+	}
+
+	deletedRemote := map[string]bool{}
+	if !r.dryRun {
+		for _, pl := range plan {
+			if err := r.apply(ctx, pairID, localRoot, remoteRoot, session, pl.e, pl.d, &rep); err != nil {
+				if fatal(ctx, err) {
+					return rep, err
+				}
+				rep.Errors = append(rep.Errors, PathError{pl.e.path, err})
+				continue
+			}
+			if pl.d.Action == ActionDeleteRemote {
+				deletedRemote[pl.e.path] = true
+			}
+		}
+	}
+
+	if err := r.syncDirs(ctx, pairID, localRoot, remoteRoot, session, dirs, remote, deletedRemote, &rep); err != nil {
+		return rep, err
+	}
+	return rep, nil
+}
+
+func (r *Runner) localPath(root, rel string) string {
+	return filepath.Join(root, filepath.FromSlash(rel))
+}
+
+func (r *Runner) remotePath(root, rel string) string {
+	return path.Join(root, rel)
 }
 
 func (r *Runner) scanLocal(root string) (map[string]Observation, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", root)
+	}
 	out := make(map[string]Observation)
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			return err // unreadable subtree: abort rather than treat as deleted
 		}
-		if path == root {
+		if p == root {
 			return nil
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		if skipPath(rel) {
-			if info.IsDir() {
+		if r.ignored(d.Name()) {
+			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		out[rel] = Observation{
-			Exists:   true,
-			Modified: info.ModTime().Truncate(time.Second),
-			Size:     info.Size(),
+		if d.Type()&fs.ModeSymlink != 0 || (!d.IsDir() && !d.Type().IsRegular()) {
+			return nil // symlinks, sockets, devices are not synced
 		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			out[rel] = Observation{Exists: true, IsDir: true}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out[rel] = Observation{Exists: true, Modified: fi.ModTime().UTC().Truncate(time.Second), Size: fi.Size()}
 		return nil
 	})
 	return out, err
 }
 
 func (r *Runner) scanRemote(ctx context.Context, session apiclient.Session, root string) (map[string]Observation, error) {
-	out := make(map[string]Observation)
-	err := r.scanRemoteRecursive(ctx, session, root, root, out)
-	return out, err
-}
-
-func (r *Runner) scanRemoteRecursive(ctx context.Context, session apiclient.Session, root, p string, out map[string]Observation) error {
-	items, err := r.client.List(ctx, session, p)
-	if err != nil {
-		return err
+	var items []apiclient.Item
+	var err error
+	if w, ok := r.client.(apiclient.Walker); ok {
+		items, err = w.Walk(ctx, session, root)
+	} else {
+		items, err = walkByList(ctx, r.client, session, root)
 	}
-	for _, item := range items {
-		rel, err := relativeTo(root, item.Path)
-		if err != nil {
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Observation, len(items))
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	for _, it := range items {
+		p := path.Clean("/" + it.Path)
+		if !strings.HasPrefix(p, prefix) {
 			continue
 		}
-		if skipPath(rel) {
+		rel := strings.TrimPrefix(p, prefix)
+		if rel == "" || r.ignoredPath(rel) {
 			continue
 		}
 		out[rel] = Observation{
 			Exists:   true,
-			Modified: item.ModifiedTime,
-			Size:     item.Size,
-			ETag:     item.ETag,
+			IsDir:    it.IsDir,
+			Modified: it.ModifiedTime.UTC().Truncate(time.Second),
+			Size:     it.Size,
+			ETag:     it.ETag,
 		}
-		if item.IsDir {
-			if err := r.scanRemoteRecursive(ctx, session, root, item.Path, out); err != nil {
-				return err
+	}
+	return out, nil
+}
+
+func walkByList(ctx context.Context, c Client, session apiclient.Session, root string) ([]apiclient.Item, error) {
+	var out []apiclient.Item
+	queue := []string{root}
+	for len(queue) > 0 {
+		dir := queue[0]
+		queue = queue[1:]
+		items, err := c.List(ctx, session, dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range items {
+			out = append(out, it)
+			if it.IsDir {
+				queue = append(queue, it.Path)
 			}
 		}
 	}
-	return nil
+	return out, nil
 }
 
-func relativeTo(base, p string) (string, error) {
-	cleanBase := filepath.Clean(strings.TrimPrefix(base, "/"))
-	cleanP := filepath.Clean(strings.TrimPrefix(p, "/"))
-	rel := strings.TrimPrefix(cleanP, cleanBase)
-	if rel == cleanP && cleanBase != "" {
-		return "", fmt.Errorf("path %q is not under %q", p, base)
-	}
-	rel = strings.TrimPrefix(rel, "/")
-	return rel, nil
-}
-
-func (r *Runner) apply(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, p string, decision Decision, localObs, remoteObs Observation) error {
-	localPath := filepath.Join(localRoot, p)
-	remotePath := filepath.Join(remoteRoot, p)
-
-	switch decision.Action {
-	case ActionUpload, ActionConflictLocalWins:
-		return r.upload(ctx, pairID, localPath, remotePath, session, p, localObs)
-	case ActionDownload, ActionConflictRemoteWins:
-		return r.download(ctx, pairID, localPath, remotePath, session, p, remoteObs)
+func (r *Runner) apply(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, d Decision, rep *Report) error {
+	p := e.path
+	switch d.Action {
+	case ActionUpload:
+		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, false, rep)
+	case ActionConflictLocalWins:
+		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, true, rep)
+	case ActionDownload:
+		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, false, rep)
+	case ActionConflictRemoteWins:
+		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, true, rep)
 	case ActionDeleteLocal:
-		if _, err := r.trash.Move(p, localPath); err != nil {
+		if _, err := r.trash.Move(p, r.localPath(localRoot, p)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		rep.DeletedLocal++
+		r.logf("deleted locally (moved to trash): %s", p)
 		return r.state.Delete(pairID, p)
 	case ActionDeleteRemote:
-		if err := r.client.Delete(ctx, session, remotePath); err != nil {
+		err := r.client.Delete(ctx, session, r.remotePath(remoteRoot, p))
+		if err != nil && !errors.Is(err, apiclient.ErrNotFound) {
 			return err
 		}
+		rep.DeletedRemote++
+		r.logf("deleted in iCloud (Recently Deleted): %s", p)
 		return r.state.Delete(pairID, p)
+	case ActionRecord:
+		h := e.local.Hash
+		if h == "" {
+			var err error
+			if h, err = r.hasher(r.localPath(localRoot, p)); err != nil {
+				return err
+			}
+		}
+		rep.Recorded++
+		return r.state.Put(pairID, p, stateindex.Record{
+			LocalModified: e.local.Modified, LocalSize: e.local.Size, LocalHash: h,
+			RemoteModified: e.remote.Modified, RemoteETag: e.remote.ETag, LastSyncedAt: time.Now(),
+		})
 	default:
-		return fmt.Errorf("unknown action %v", decision.Action)
+		return fmt.Errorf("unknown action %v", d.Action)
 	}
 }
 
-func (r *Runner) upload(ctx context.Context, pairID, localPath, remotePath string, session apiclient.Session, relPath string, obs Observation) error {
-	if r.maxFileSize > 0 && obs.Size > r.maxFileSize {
-		return fmt.Errorf("syncengine: %s exceeds max file size (%d > %d)", relPath, obs.Size, r.maxFileSize)
-	}
-
+func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, conflict bool, rep *Report) error {
+	p := e.path
+	localPath := r.localPath(localRoot, p)
 	f, err := os.Open(localPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
-	if err := r.client.Upload(ctx, session, remotePath, f, obs.Size); err != nil {
-		return err
-	}
-
-	hash, err := r.hasher(localPath)
+	fi, err := f.Stat()
 	if err != nil {
 		return err
 	}
+	if r.maxFileSize > 0 && fi.Size() > r.maxFileSize {
+		rep.Skipped = append(rep.Skipped, fmt.Sprintf("%s (%d bytes, over max_file_size)", p, fi.Size()))
+		return nil
+	}
 
-	return r.state.Put(pairID, relPath, stateindex.Record{
-		LocalModified:  obs.Modified,
-		LocalSize:      obs.Size,
-		LocalHash:      hash,
-		RemoteModified: obs.Modified,
-		RemoteETag:     obs.ETag,
-		LastSyncedAt:   time.Now(),
+	if conflict && e.remote.Exists {
+		// Keep the losing iCloud version recoverable in the local trash.
+		if err := r.stashRemote(ctx, session, remoteRoot, p, localPath); err != nil {
+			return fmt.Errorf("saving the iCloud version before overwriting it: %w", err)
+		}
+	}
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	mtime := fi.ModTime().UTC().Truncate(time.Second)
+
+	item, err := r.client.Upload(ctx, session, r.remotePath(remoteRoot, p), f, fi.Size(), mtime)
+	if err != nil {
+		if e.hasPrior {
+			// The remote copy may already be in Recently Deleted (replace =
+			// trash + add). Forget its old identity so the next pass
+			// re-uploads instead of reading "missing remotely" as a delete.
+			rec := stateindex.Record{
+				LocalModified: e.prior.LocalModified, LocalSize: e.prior.LocalSize, LocalHash: e.prior.LocalHash,
+				LastSyncedAt: e.prior.LastSyncedAt,
+			}
+			_ = r.state.Put(pairID, p, rec)
+		}
+		return err
+	}
+	remoteMod := item.ModifiedTime.UTC().Truncate(time.Second)
+	if remoteMod.IsZero() {
+		remoteMod = mtime
+	}
+	if conflict {
+		rep.Conflicts++
+	}
+	rep.Uploaded++
+	r.logf("uploaded: %s", p)
+	return r.state.Put(pairID, p, stateindex.Record{
+		LocalModified: mtime, LocalSize: fi.Size(), LocalHash: hash,
+		RemoteModified: remoteMod, RemoteETag: item.ETag, LastSyncedAt: time.Now(),
 	})
 }
 
-func (r *Runner) download(ctx context.Context, pairID, localPath, remotePath string, session apiclient.Session, relPath string, obs Observation) error {
-	rc, err := r.client.Fetch(ctx, session, remotePath)
+// stashRemote downloads the iCloud copy of p into the local trash.
+func (r *Runner) stashRemote(ctx context.Context, session apiclient.Session, remoteRoot, p, localPath string) error {
+	rc, err := r.client.Fetch(ctx, session, r.remotePath(remoteRoot, p))
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+".*.isync.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, rc); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	ext := path.Ext(p)
+	_, err = r.trash.Move(strings.TrimSuffix(p, ext)+" (iCloud version)"+ext, tmpName)
+	return err
+}
+
+func (r *Runner) download(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, conflict bool, rep *Report) error {
+	p := e.path
+	localPath := r.localPath(localRoot, p)
+	if r.maxFileSize > 0 && e.remote.Size > r.maxFileSize {
+		rep.Skipped = append(rep.Skipped, fmt.Sprintf("%s (%d bytes, over max_file_size)", p, e.remote.Size))
+		return nil
+	}
+	rc, err := r.client.Fetch(ctx, session, r.remotePath(remoteRoot, p))
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
 
-	if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 		return err
 	}
-
-	tmp := localPath + ".isync.tmp"
-	out, err := os.Create(tmp)
+	tmp, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+".*.isync.tmp")
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
 
-	written, err := io.Copy(out, rc)
+	h := sha256.New()
+	written, err := io.Copy(io.MultiWriter(tmp, h), rc)
 	if err != nil {
-		out.Close()
-		_ = os.Remove(tmp)
+		tmp.Close()
 		return err
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
 		return err
 	}
-
-	if err := os.Rename(tmp, localPath); err != nil {
-		_ = os.Remove(tmp)
+	if err := tmp.Close(); err != nil {
 		return err
 	}
-
-	_ = os.Chtimes(localPath, obs.Modified, obs.Modified)
-
-	return r.state.Put(pairID, relPath, stateindex.Record{
-		LocalModified:  obs.Modified,
-		LocalSize:      written,
-		RemoteModified: obs.Modified,
-		RemoteETag:     obs.ETag,
-		LastSyncedAt:   time.Now(),
+	if e.remote.Size > 0 && written != e.remote.Size {
+		return fmt.Errorf("%w: downloaded %d bytes, iCloud listed %d", apiclient.ErrTransient, written, e.remote.Size)
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	if conflict {
+		if _, err := os.Lstat(localPath); err == nil {
+			// Keep the losing local version recoverable.
+			if _, err := r.trash.Move(p, localPath); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.Rename(tmpName, localPath); err != nil {
+		return err
+	}
+	if !e.remote.Modified.IsZero() {
+		_ = os.Chtimes(localPath, e.remote.Modified, e.remote.Modified)
+	}
+	fi, err := os.Stat(localPath)
+	if err != nil {
+		return err
+	}
+	if conflict {
+		rep.Conflicts++
+	}
+	rep.Downloaded++
+	r.logf("downloaded: %s", p)
+	return r.state.Put(pairID, p, stateindex.Record{
+		LocalModified: fi.ModTime().UTC().Truncate(time.Second), LocalSize: fi.Size(), LocalHash: hex.EncodeToString(h.Sum(nil)),
+		RemoteModified: e.remote.Modified, RemoteETag: e.remote.ETag, LastSyncedAt: time.Now(),
 	})
+}
+
+// syncDirs reconciles folders after files: creates new ones on the other
+// side (so empty folders sync too) and removes folders deleted on one side
+// once they are empty on the other.
+func (r *Runner) syncDirs(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, dirs []*entry, remote map[string]Observation, deletedRemote map[string]bool, rep *Report) error {
+	dirRecord := stateindex.Record{IsDir: true}
+	remoteHasContent := func(dir string) bool {
+		prefix := dir + "/"
+		for p := range remote {
+			if strings.HasPrefix(p, prefix) && !deletedRemote[p] {
+				return true
+			}
+		}
+		return false
+	}
+	pathErr := func(p string, err error) error {
+		if fatal(ctx, err) {
+			return err
+		}
+		rep.Errors = append(rep.Errors, PathError{p, err})
+		return nil
+	}
+
+	// Shallow-first for creation.
+	for _, e := range dirs {
+		p := e.path
+		switch {
+		case e.local.Exists && e.remote.Exists:
+			if !e.hasPrior && !r.dryRun {
+				dirRecord.LastSyncedAt = time.Now()
+				_ = r.state.Put(pairID, p, dirRecord)
+			}
+		case e.local.Exists && !e.hasPrior:
+			rep.Planned = append(rep.Planned, Decision{Action: ActionUpload, Path: p + "/"})
+			if r.dryRun {
+				continue
+			}
+			if err := r.client.Mkdir(ctx, session, r.remotePath(remoteRoot, p)); err != nil {
+				if ferr := pathErr(p, err); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+			rep.DirsCreated++
+			dirRecord.LastSyncedAt = time.Now()
+			_ = r.state.Put(pairID, p, dirRecord)
+		case e.remote.Exists && !e.hasPrior:
+			rep.Planned = append(rep.Planned, Decision{Action: ActionDownload, Path: p + "/"})
+			if r.dryRun {
+				continue
+			}
+			if err := os.MkdirAll(r.localPath(localRoot, p), 0o755); err != nil {
+				if ferr := pathErr(p, err); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+			rep.DirsCreated++
+			dirRecord.LastSyncedAt = time.Now()
+			_ = r.state.Put(pairID, p, dirRecord)
+		}
+	}
+
+	// Deepest-first for removal.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		e := dirs[i]
+		p := e.path
+		if !e.hasPrior {
+			continue
+		}
+		switch {
+		case !e.local.Exists && !e.remote.Exists:
+			if !r.dryRun {
+				_ = r.state.Delete(pairID, p)
+			}
+		case e.local.Exists && !e.remote.Exists:
+			// Deleted in iCloud: remove locally once nothing unsynced is left.
+			lp := r.localPath(localRoot, p)
+			entries, err := os.ReadDir(lp)
+			if err != nil || len(entries) > 0 {
+				if !r.dryRun {
+					_ = r.state.Delete(pairID, p) // keep it; re-created remotely by its content
+				}
+				continue
+			}
+			rep.Planned = append(rep.Planned, Decision{Action: ActionDeleteLocal, Path: p + "/"})
+			if r.dryRun {
+				continue
+			}
+			if err := os.Remove(lp); err != nil {
+				if ferr := pathErr(p, err); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+			rep.DirsRemoved++
+			_ = r.state.Delete(pairID, p)
+		case !e.local.Exists && e.remote.Exists:
+			// Deleted locally: remove from iCloud once empty there.
+			if remoteHasContent(p) {
+				if !r.dryRun {
+					_ = r.state.Delete(pairID, p)
+				}
+				continue
+			}
+			rep.Planned = append(rep.Planned, Decision{Action: ActionDeleteRemote, Path: p + "/"})
+			if r.dryRun {
+				continue
+			}
+			if err := r.client.Delete(ctx, session, r.remotePath(remoteRoot, p)); err != nil && !errors.Is(err, apiclient.ErrNotFound) {
+				if ferr := pathErr(p, err); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+			rep.DirsRemoved++
+			for q := range remote {
+				if strings.HasPrefix(q, p+"/") {
+					deletedRemote[q] = true
+				}
+			}
+			deletedRemote[p] = true
+			_ = r.state.Delete(pairID, p)
+		}
+	}
+	return nil
 }
 
 func hashFile(path string) (string, error) {
@@ -322,5 +750,5 @@ func hashFile(path string) (string, error) {
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

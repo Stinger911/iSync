@@ -1,9 +1,13 @@
 #!/bin/bash
+# Build and install isync/isyncd for the current user, plus the systemd
+# user unit. No root needed.
 set -euo pipefail
 
 PREFIX="${PREFIX:-${HOME}/.local}"
 BINDIR="${PREFIX}/bin"
 SYSTEMD_USER_DIR="${SYSTEMD_USER_DIR:-${HOME}/.config/systemd/user}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/isync"
+DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/isync"
 
 usage() {
     echo "Usage: $0 [--prefix PREFIX] [--systemd-dir DIR]"
@@ -33,36 +37,37 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Build static binaries for the host architecture.
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${BINDIR}/isync" ./cmd/isync
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${BINDIR}/isyncd" ./cmd/isyncd
+cd "$(dirname "$0")/.."
 
-# Install the systemd user unit.
+VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+LDFLAGS="-s -w -X github.com/Stinger911/iSync/internal/cli.Version=${VERSION}"
+
+mkdir -p "${BINDIR}"
+CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "${BINDIR}/isync" ./cmd/isync
+CGO_ENABLED=0 go build -trimpath -ldflags="${LDFLAGS}" -o "${BINDIR}/isyncd" ./cmd/isyncd
+echo "Installed isync and isyncd ${VERSION} to ${BINDIR}" >&2
+
 mkdir -p "${SYSTEMD_USER_DIR}"
-cp systemd/isyncd.service "${SYSTEMD_USER_DIR}/isyncd.service"
+sed "s|%h/.local/bin/isyncd|${BINDIR}/isyncd|" systemd/isyncd.service > "${SYSTEMD_USER_DIR}/isyncd.service"
+echo "Installed ${SYSTEMD_USER_DIR}/isyncd.service" >&2
 
-# Create runtime/state directories.
-mkdir -p "${HOME}/.config/isync"
-mkdir -p "${HOME}/.local/share/isync"
-mkdir -p "${HOME}/.local/state/isync"
-mkdir -p "${XDG_RUNTIME_DIR:-/run/user/$(id - u)}/isync" 2>/dev/null || true
+install -d -m 0700 "${CONFIG_DIR}" "${DATA_DIR}"
 
-# Install a placeholder credential file with strict permissions.
-if [[ ! -f "${HOME}/.config/isync/master-passphrase" ]]; then
-    install -m 0600 /dev/null "${HOME}/.config/isync/master-passphrase"
-    cat >&2 <<'EOF'
-Created ~/.config/isync/master-passphrase (empty).
-Write your iSync master passphrase there and run:
-  systemctl --user daemon-reload
+if [[ ! -s "${CONFIG_DIR}/master-passphrase" ]]; then
+    cat >&2 <<EOF
+
+Next steps:
+  isync login                       # Apple ID, password, 2FA, choose a master passphrase
+  isync add ID LOCAL-DIR ICLOUD-PATH
+  isync sync --dry-run              # preview
+  install -m 0600 /dev/null ${CONFIG_DIR}/master-passphrase
+  # write the master passphrase into that file (one line), then:
   systemctl --user enable --now isyncd
 EOF
-else
-    echo "~/.config/isync/master-passphrase already exists; not overwriting." >&2
 fi
 
-# Reload systemd if running under systemd.
 if systemctl --user daemon-reload 2>/dev/null; then
-    echo "Run 'systemctl --user enable --now isyncd' to start the daemon." >&2
+    echo "systemd user units reloaded." >&2
 else
-    echo "systemd not available or not running; unit file installed at ${SYSTEMD_USER_DIR}." >&2
+    echo "systemd --user is not available; run isyncd yourself." >&2
 fi

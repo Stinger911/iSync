@@ -1,136 +1,161 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Stinger911/iSync/internal/apiclient"
 	"github.com/Stinger911/iSync/internal/apiclient/fake"
+	"github.com/Stinger911/iSync/internal/auth"
 	"github.com/Stinger911/iSync/internal/config"
 	"github.com/Stinger911/iSync/internal/ipc"
 )
 
-func TestDaemonSyncsOnLocalChange(t *testing.T) {
-	client := fake.NewServer()
-	client.AddAccount("test@example.com", "pass")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	session, _, err := client.Authenticate(ctx, "test@example.com", "pass")
-	if err != nil {
-		t.Fatalf("authenticate: %v", err)
-	}
-	if err := client.Upload(ctx, session, "/iCloud/docs/.isync-root", bytes.NewReader(nil), 0); err != nil {
-		t.Fatalf("seed root: %v", err)
-	}
+type env struct {
+	t       *testing.T
+	ctx     context.Context
+	client  *fake.Server
+	session apiclient.Session
+	local   string
+	tmp     string
+	status  *ipc.StatusStore
+	d       *Daemon
+	done    chan error
+}
 
-	tmp := t.TempDir()
-	localRoot := filepath.Join(tmp, "local")
-	_ = os.MkdirAll(localRoot, 0o700)
+func start(t *testing.T, store func(env *env) *auth.Store) *env {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	e := &env{t: t, ctx: ctx, client: fake.NewServer(), tmp: t.TempDir(), done: make(chan error, 1)}
+	e.client.AddAccount("test@example.com", "pass")
+	var err error
+	e.session, _, err = e.client.Authenticate(ctx, "test@example.com", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.client.Mkdir(ctx, e.session, "/iCloud/docs"); err != nil {
+		t.Fatal(err)
+	}
+	e.local = filepath.Join(e.tmp, "local")
+	_ = os.MkdirAll(e.local, 0o700)
 
 	cfg := config.Default()
-	cfg.Pairs = []config.Pair{{
-		ID:         "docs",
-		LocalPath:  localRoot,
-		RemotePath: "/iCloud/docs",
-		ICloudPath: "/iCloud/docs",
-		Enabled:    true,
-	}}
-	cfg.Daemon.PollIntervalBaseline = config.Duration(60 * time.Second)
-	cfg.Daemon.PollIntervalActive = config.Duration(1 * time.Second)
-	cfg.Daemon.PollIntervalIdle = config.Duration(5 * time.Second)
+	cfg.Pairs = []config.Pair{{ID: "docs", LocalPath: e.local, ICloudPath: "/iCloud/docs", Enabled: true}}
+	cfg.Daemon.PollIntervalBaseline = config.Duration(300 * time.Millisecond)
+	cfg.Daemon.PollIntervalActive = config.Duration(200 * time.Millisecond)
+	cfg.Daemon.PollIntervalIdle = config.Duration(500 * time.Millisecond)
 
-	d, err := NewWithPaths(cfg, session, filepath.Join(tmp, "state.db"), filepath.Join(tmp, "trash"), filepath.Join(tmp, "status.json"))
-	if err != nil {
-		t.Fatalf("NewWithPaths: %v", err)
+	statusPath := filepath.Join(e.tmp, "status.json")
+	e.status = ipc.NewStatusStore(statusPath)
+	opts := Options{
+		StatePath: filepath.Join(e.tmp, "state.db"), TrashPath: filepath.Join(e.tmp, "trash"), StatusPath: statusPath,
+		Client: e.client, Debounce: 100 * time.Millisecond, Logf: t.Logf,
 	}
-	defer d.Close()
-
-	// Inject the fake client after construction.
-	d.client = client
-	d.status = ipc.NewStatusStore(filepath.Join(tmp, "status.json"))
-
-	// Start daemon briefly.
-	done := make(chan struct{})
-	go func() {
-		_ = d.Run()
-		close(done)
-	}()
-
-	// Wait until the initial status is written, then record baseline sync time.
-	var baselineSync time.Time
-	for start := time.Now(); time.Since(start) < 5*time.Second; {
-		status, err := d.status.Read()
-		if err != nil {
-			t.Fatalf("read status: %v", err)
-		}
-		if ps, ok := status.PairStatuses["docs"]; ok {
-			baselineSync = ps.LastSyncAt
-			if !baselineSync.IsZero() {
-				break
+	if store != nil {
+		opts.Store = store(e)
+	}
+	e.d, err = New(cfg, e.session, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	go func() { e.done <- e.d.Run(runCtx) }()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-e.done:
+			if err != nil {
+				t.Errorf("Run returned %v on shutdown", err)
 			}
+		case <-time.After(10 * time.Second):
+			t.Error("daemon did not stop")
+		}
+		_ = e.d.Close()
+	})
+	return e
+}
+
+func (e *env) waitFor(what string, cond func() bool) {
+	e.t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		if cond() {
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if baselineSync.IsZero() {
-		t.Fatal("daemon never wrote initial status")
-	}
-
-	// Write a local file and wait for a *new* LastSyncAt.
-	if err := os.WriteFile(filepath.Join(localRoot, "a.txt"), []byte("hello"), 0o600); err != nil {
-		t.Fatalf("write local: %v", err)
-	}
-
-	var synced bool
-	for start := time.Now(); time.Since(start) < 10*time.Second; {
-		status, err := d.status.Read()
-		if err != nil {
-			t.Fatalf("read status: %v", err)
-		}
-		if ps, ok := status.PairStatuses["docs"]; ok {
-			if ps.OK && ps.LastSyncAt.After(baselineSync) {
-				synced = true
-				break
-			}
-			if !ps.OK {
-				t.Fatalf("pair error: %s", ps.Error)
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !synced {
-		t.Fatal("daemon did not resync after local change")
-	}
-
-	// Wait until the remote file is actually observable.
-	for start := time.Now(); time.Since(start) < 5*time.Second; {
-		if r, err := client.Fetch(ctx, session, "/iCloud/docs/a.txt"); err == nil {
-			defer r.Close()
-			got, err := io.ReadAll(r)
-			if err != nil {
-				t.Fatalf("read remote: %v", err)
-			}
-			if string(got) != "hello" {
-				t.Fatalf("remote content = %q, want hello", got)
-			}
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatal("uploaded file not visible on remote after sync")
+	st, _ := e.status.Read()
+	e.t.Fatalf("timed out waiting for %s; status=%+v", what, st)
 }
 
-// NewWithClient is a test helper that builds a Daemon with an injected client.
-func NewWithClient(cfg config.Config, session apiclient.Session, client apiclient.Client, statusPath string) (*Daemon, error) {
-	d, err := NewWithPaths(cfg, session, "", "", statusPath)
+func (e *env) remote(rel string) string {
+	rc, err := e.client.Fetch(e.ctx, e.session, "/iCloud/docs/"+rel)
 	if err != nil {
-		return nil, err
+		return ""
 	}
-	d.client = client
-	d.status = ipc.NewStatusStore(statusPath)
-	return d, nil
+	defer rc.Close()
+	b, _ := io.ReadAll(rc)
+	return string(b)
+}
+
+func TestDaemonSyncsBothDirections(t *testing.T) {
+	e := start(t, nil)
+	e.waitFor("initial pass", func() bool {
+		st, _ := e.status.Read()
+		return st.PairStatuses["docs"].OK && st.PID == os.Getpid()
+	})
+
+	if err := os.WriteFile(filepath.Join(e.local, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor("local file uploaded", func() bool { return e.remote("a.txt") == "hello" })
+
+	if _, err := e.client.Upload(e.ctx, e.session, "/iCloud/docs/sub/b.txt", strings.NewReader("from icloud"), 11, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor("remote file downloaded by polling", func() bool {
+		b, err := os.ReadFile(filepath.Join(e.local, "sub/b.txt"))
+		return err == nil && string(b) == "from icloud"
+	})
+}
+
+func TestDaemonReportsExpiredLoginAndResumesAfterRelogin(t *testing.T) {
+	credPath := ""
+	var store *auth.Store
+	e := start(t, func(e *env) *auth.Store {
+		credPath = filepath.Join(e.tmp, "credentials.age")
+		store = auth.NewStore(credPath, "test-pass")
+		if err := store.Save("test@example.com", e.session); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	})
+	e.waitFor("initial pass", func() bool { st, _ := e.status.Read(); return st.PairStatuses["docs"].OK })
+
+	e.client.ExpireSession(e.session)
+	if err := os.WriteFile(filepath.Join(e.local, "c.txt"), []byte("c"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.waitFor("unhealthy status asking for login", func() bool {
+		st, _ := e.status.Read()
+		return !st.Healthy && strings.Contains(st.Message, "isync login") && strings.Contains(st.PairStatuses["docs"].Error, "login")
+	})
+
+	// `isync login` writes a fresh session; the daemon must notice it.
+	fresh, _, err := e.client.Authenticate(e.ctx, "test@example.com", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // distinct mtime
+	if err := store.Save("test@example.com", fresh); err != nil {
+		t.Fatal(err)
+	}
+	e.session = fresh
+	e.waitFor("upload after re-login", func() bool { return e.remote("c.txt") == "c" })
+	e.waitFor("healthy again", func() bool { st, _ := e.status.Read(); return st.Healthy })
 }

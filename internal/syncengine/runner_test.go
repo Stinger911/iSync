@@ -1,12 +1,13 @@
 package syncengine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,157 +17,509 @@ import (
 	"github.com/Stinger911/iSync/internal/trash"
 )
 
-func TestRunnerUploadsNewLocalFile(t *testing.T) {
+const remoteRoot = "/iCloud/docs"
+
+type harness struct {
+	t        *testing.T
+	ctx      context.Context
+	client   *fake.Server
+	session  apiclient.Session
+	state    *stateindex.Store
+	trashDir string
+	local    string
+	opts     []Option
+}
+
+func newHarness(t *testing.T, opts ...Option) *harness {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
 	client := fake.NewServer()
 	client.AddAccount("test@example.com", "pass")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	session, _, err := client.Authenticate(ctx, "test@example.com", "pass")
 	if err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
-
+	if err := client.Mkdir(ctx, session, remoteRoot); err != nil {
+		t.Fatalf("mkdir remote root: %v", err)
+	}
 	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "state.db")
-	state, err := stateindex.Open(dbPath)
+	st, err := stateindex.Open(filepath.Join(tmp, "state.db"))
 	if err != nil {
 		t.Fatalf("open state: %v", err)
 	}
-	t.Cleanup(func() { _ = state.Close() })
-
-	trashDir := filepath.Join(tmp, "trash")
-	mgr := trash.New(trashDir, 30*24*time.Hour)
-
-	localRoot := filepath.Join(tmp, "local")
-	remoteRoot := "/iCloud/docs"
-	_ = os.MkdirAll(localRoot, 0o700)
-	if err := client.Upload(ctx, session, "/iCloud/docs/.isync-root", bytes.NewReader(nil), 0); err != nil {
-		t.Fatalf("seed remote root: %v", err)
+	t.Cleanup(func() { _ = st.Close() })
+	local := filepath.Join(tmp, "local")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	return &harness{t: t, ctx: ctx, client: client, session: session, state: st, trashDir: filepath.Join(tmp, "trash"), local: local, opts: opts}
+}
 
-	if err := os.WriteFile(filepath.Join(localRoot, "a.txt"), []byte("hello"), 0o600); err != nil {
-		t.Fatalf("write local: %v", err)
-	}
-
-	runner := NewRunner(client, state, mgr, 0)
-	if err := runner.SyncPair(ctx, "docs", localRoot, remoteRoot, session); err != nil {
-		t.Fatalf("SyncPair: %v", err)
-	}
-
-	rc, err := client.Fetch(ctx, session, "/iCloud/docs/a.txt")
+func (h *harness) sync(extra ...Option) Report {
+	h.t.Helper()
+	rep, err := h.syncErr(extra...)
 	if err != nil {
-		t.Fatalf("fetch remote: %v", err)
+		h.t.Fatalf("SyncPair: %v", err)
+	}
+	if len(rep.Errors) > 0 {
+		h.t.Fatalf("SyncPair path errors: %v", rep.Errors)
+	}
+	return rep
+}
+
+func (h *harness) syncErr(extra ...Option) (Report, error) {
+	r := NewRunner(h.client, h.state, trash.New(h.trashDir, 0), 0, append(append([]Option{}, h.opts...), extra...)...)
+	return r.SyncPair(h.ctx, "docs", h.local, remoteRoot, h.session)
+}
+
+func (h *harness) writeLocal(rel, content string, mtime time.Time) {
+	h.t.Helper()
+	p := filepath.Join(h.local, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	if !mtime.IsZero() {
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+}
+
+func (h *harness) readLocal(rel string) (string, bool) {
+	b, err := os.ReadFile(filepath.Join(h.local, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+func (h *harness) writeRemote(rel, content string, mtime time.Time) {
+	h.t.Helper()
+	if _, err := h.client.Upload(h.ctx, h.session, remoteRoot+"/"+rel, strings.NewReader(content), int64(len(content)), mtime); err != nil {
+		h.t.Fatalf("remote upload: %v", err)
+	}
+}
+
+func (h *harness) readRemote(rel string) (string, bool) {
+	rc, err := h.client.Fetch(h.ctx, h.session, remoteRoot+"/"+rel)
+	if err != nil {
+		return "", false
 	}
 	defer rc.Close()
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("read remote: %v", err)
-	}
-	if string(got) != "hello" {
-		t.Fatalf("remote content = %q, want hello", got)
-	}
+	b, _ := io.ReadAll(rc)
+	return string(b), true
+}
 
-	rec, err := state.Get("docs", "a.txt")
-	if err != nil {
-		t.Fatalf("state get: %v", err)
-	}
-	if rec.LocalSize != 5 || rec.LocalHash == "" {
-		t.Fatalf("record = %+v, want size=5 and non-empty hash", rec)
+func (h *harness) trashFiles() []string {
+	var out []string
+	_ = filepath.Walk(h.trashDir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			b, _ := os.ReadFile(p)
+			out = append(out, filepath.Base(p)+"="+string(b))
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// assertQuiet runs another pass and requires it to do nothing at all.
+func (h *harness) assertQuiet() {
+	h.t.Helper()
+	h.client.ResetOps()
+	rep := h.sync()
+	ops := h.client.Ops()
+	if rep.Changes() != 0 || ops.Uploads+ops.Fetches+ops.Deletes+ops.Mkdirs != 0 {
+		h.t.Fatalf("second pass not idempotent: report=%s planned=%v ops=%+v", rep, rep.Planned, ops)
 	}
 }
 
-func TestRunnerDownloadsNewRemoteFile(t *testing.T) {
-	client := fake.NewServer()
-	client.AddAccount("test@example.com", "pass")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	session, _, err := client.Authenticate(ctx, "test@example.com", "pass")
+var (
+	base = time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	tA   = base.Add(time.Hour)
+	tB   = base.Add(2 * time.Hour)
+)
+
+func TestRunnerFirstSyncDownloadsNestedTreeAndIsIdempotent(t *testing.T) {
+	h := newHarness(t)
+	h.writeRemote("a.md", "alpha", base)
+	h.writeRemote("notes/b.md", "bravo", base)
+	h.writeRemote("notes/deep/c.md", "charlie", base)
+	if err := h.client.Mkdir(h.ctx, h.session, remoteRoot+"/empty"); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := h.sync()
+	if rep.Downloaded != 3 {
+		t.Fatalf("downloaded = %d, want 3 (%s)", rep.Downloaded, rep)
+	}
+	for rel, want := range map[string]string{"a.md": "alpha", "notes/b.md": "bravo", "notes/deep/c.md": "charlie"} {
+		if got, _ := h.readLocal(rel); got != want {
+			t.Errorf("%s = %q, want %q", rel, got, want)
+		}
+	}
+	fi, err := os.Stat(filepath.Join(h.local, "notes/deep/c.md"))
+	if err != nil || !fi.ModTime().Equal(base) {
+		t.Errorf("downloaded mtime = %v, want %v (err %v)", fi.ModTime(), base, err)
+	}
+	if fi, err := os.Stat(filepath.Join(h.local, "empty")); err != nil || !fi.IsDir() {
+		t.Errorf("empty remote folder not created locally: %v", err)
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerFirstSyncUploadsNestedTreeAndIsIdempotent(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("x.txt", "x-ray", base)
+	h.writeLocal("dir/y.txt", "yankee", base)
+	if err := os.MkdirAll(filepath.Join(h.local, "dir/empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := h.sync()
+	if rep.Uploaded != 2 || rep.DirsCreated == 0 {
+		t.Fatalf("report = %s", rep)
+	}
+	if got, _ := h.readRemote("dir/y.txt"); got != "yankee" {
+		t.Errorf("remote dir/y.txt = %q", got)
+	}
+	items, err := h.client.List(h.ctx, h.session, remoteRoot+"/dir")
 	if err != nil {
-		t.Fatalf("authenticate: %v", err)
+		t.Fatal(err)
 	}
+	foundEmpty := false
+	for _, it := range items {
+		if it.Path == remoteRoot+"/dir/empty" && it.IsDir {
+			foundEmpty = true
+		}
+	}
+	if !foundEmpty {
+		t.Errorf("empty local folder not created remotely: %+v", items)
+	}
+	h.assertQuiet()
+}
 
-	if err := client.Upload(ctx, session, "/iCloud/docs/b.txt", bytes.NewReader([]byte("remote")), 6); err != nil {
-		t.Fatalf("seed upload: %v", err)
-	}
+func TestRunnerPropagatesEditsBothWays(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("l.txt", "v1", base)
+	h.writeRemote("r.txt", "v1", base)
+	h.sync()
 
-	tmp := t.TempDir()
-	localRoot := filepath.Join(tmp, "local")
-	_ = os.MkdirAll(localRoot, 0o700)
-	dbPath := filepath.Join(tmp, "state.db")
-	state, err := stateindex.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open state: %v", err)
+	h.writeLocal("l.txt", "v2-local", tA)
+	h.writeRemote("r.txt", "v2-remote", tA)
+	rep := h.sync()
+	if rep.Uploaded != 1 || rep.Downloaded != 1 || rep.Conflicts != 0 {
+		t.Fatalf("report = %s", rep)
 	}
-	t.Cleanup(func() { _ = state.Close() })
+	if got, _ := h.readRemote("l.txt"); got != "v2-local" {
+		t.Errorf("remote l.txt = %q", got)
+	}
+	if got, _ := h.readLocal("r.txt"); got != "v2-remote" {
+		t.Errorf("local r.txt = %q", got)
+	}
+	h.assertQuiet()
+}
 
-	trashDir := filepath.Join(tmp, "trash")
-	mgr := trash.New(trashDir, 30*24*time.Hour)
+func TestRunnerTouchWithoutChangeIsNotUploaded(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("t.txt", "same", base)
+	h.sync()
+	if err := os.Chtimes(filepath.Join(h.local, "t.txt"), tA, tA); err != nil {
+		t.Fatal(err)
+	}
+	h.client.ResetOps()
+	rep := h.sync()
+	if rep.Uploaded != 0 || rep.Recorded != 1 || h.client.Ops().Uploads != 0 {
+		t.Fatalf("touch caused transfer: %s ops=%+v", rep, h.client.Ops())
+	}
+	h.assertQuiet()
+}
 
-	runner := NewRunner(client, state, mgr, 0)
-	if err := runner.SyncPair(ctx, "docs", localRoot, "/iCloud/docs", session); err != nil {
-		t.Fatalf("SyncPair: %v", err)
+func TestRunnerConflictRemoteWinsKeepsLocalInTrash(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("c.txt", "base", base)
+	h.sync()
+	h.writeLocal("c.txt", "local edit", tA)
+	h.writeRemote("c.txt", "remote edit", tB)
+	rep := h.sync()
+	if rep.Conflicts != 1 || rep.Downloaded != 1 {
+		t.Fatalf("report = %s", rep)
 	}
+	if got, _ := h.readLocal("c.txt"); got != "remote edit" {
+		t.Errorf("local = %q, want remote edit", got)
+	}
+	if tr := h.trashFiles(); len(tr) != 1 || tr[0] != "c.txt=local edit" {
+		t.Errorf("trash = %v, want the losing local edit", tr)
+	}
+	h.assertQuiet()
+}
 
-	got, err := os.ReadFile(filepath.Join(localRoot, "b.txt"))
-	if err != nil {
-		t.Fatalf("read local: %v", err)
+func TestRunnerConflictLocalWinsKeepsICloudVersionInTrash(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("c.txt", "base", base)
+	h.sync()
+	h.writeRemote("c.txt", "remote edit", tA)
+	h.writeLocal("c.txt", "local edit", tB)
+	rep := h.sync()
+	if rep.Conflicts != 1 || rep.Uploaded != 1 {
+		t.Fatalf("report = %s", rep)
 	}
-	if string(got) != "remote" {
-		t.Fatalf("local content = %q, want remote", got)
+	if got, _ := h.readRemote("c.txt"); got != "local edit" {
+		t.Errorf("remote = %q, want local edit", got)
 	}
+	if tr := h.trashFiles(); len(tr) != 1 || tr[0] != "c (iCloud version).txt=remote edit" {
+		t.Errorf("trash = %v, want the losing iCloud version", tr)
+	}
+	h.assertQuiet()
+}
 
-	rec, err := state.Get("docs", "b.txt")
-	if err != nil {
-		t.Fatalf("state get: %v", err)
+func TestRunnerDeletesPropagateAndLandInTrash(t *testing.T) {
+	h := newHarness(t)
+	for _, n := range []string{"keep1", "keep2", "keep3", "gone-local", "gone-remote"} {
+		h.writeLocal("d/"+n+".txt", n, base)
 	}
-	if rec.LocalSize != 6 {
-		t.Fatalf("record size = %d, want 6", rec.LocalSize)
+	h.sync()
+
+	if err := os.Remove(filepath.Join(h.local, "d/gone-local.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Delete(h.ctx, h.session, remoteRoot+"/d/gone-remote.txt"); err != nil {
+		t.Fatal(err)
+	}
+	rep := h.sync()
+	if rep.DeletedLocal != 1 || rep.DeletedRemote != 1 {
+		t.Fatalf("report = %s", rep)
+	}
+	if _, ok := h.readRemote("d/gone-local.txt"); ok {
+		t.Error("local delete not propagated to iCloud")
+	}
+	if _, ok := h.readLocal("d/gone-remote.txt"); ok {
+		t.Error("iCloud delete not propagated locally")
+	}
+	if tr := h.trashFiles(); len(tr) != 1 || tr[0] != "gone-remote.txt=gone-remote" {
+		t.Errorf("trash = %v", tr)
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerRemovesFoldersDeletedOnOneSide(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("keep.txt", "k", base)
+	h.writeLocal("keep2.txt", "k", base)
+	h.writeLocal("keep3.txt", "k", base)
+	h.writeLocal("old/one.txt", "1", base)
+	h.writeRemote("rold/two.txt", "2", base)
+	h.sync()
+
+	if err := os.RemoveAll(filepath.Join(h.local, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Delete(h.ctx, h.session, remoteRoot+"/rold"); err != nil {
+		t.Fatal(err)
+	}
+	rep := h.sync()
+	if rep.DirsRemoved != 2 {
+		t.Fatalf("dirs removed = %d, report=%s planned=%v", rep.DirsRemoved, rep, rep.Planned)
+	}
+	if _, err := h.client.List(h.ctx, h.session, remoteRoot+"/old"); !errors.Is(err, apiclient.ErrNotFound) {
+		t.Errorf("remote folder old still exists (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.local, "rold")); !os.IsNotExist(err) {
+		t.Errorf("local folder rold still exists (err=%v)", err)
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerRefusesMassDelete(t *testing.T) {
+	h := newHarness(t)
+	for i := 0; i < 12; i++ {
+		h.writeLocal("m/"+string(rune('a'+i))+".txt", "x", base)
+	}
+	h.sync()
+	if err := os.RemoveAll(filepath.Join(h.local, "m")); err != nil {
+		t.Fatal(err)
+	}
+	h.client.ResetOps()
+	_, err := h.syncErr()
+	if !errors.Is(err, ErrMassDelete) {
+		t.Fatalf("err = %v, want ErrMassDelete", err)
+	}
+	if h.client.Ops().Deletes != 0 {
+		t.Fatal("deleted despite the guard")
+	}
+	rep, err := h.syncErr(WithAllowMassDelete(true))
+	if err != nil || rep.DeletedRemote != 12 {
+		t.Fatalf("with override: err=%v report=%s", err, rep)
 	}
 }
 
-func TestRunnerPropagatesLocalDeleteToRemote(t *testing.T) {
-	client := fake.NewServer()
-	client.AddAccount("test@example.com", "pass")
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	session, _, err := client.Authenticate(ctx, "test@example.com", "pass")
-	if err != nil {
-		t.Fatalf("authenticate: %v", err)
+func TestRunnerMissingLocalRootIsAnErrorNotADelete(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("a.txt", "a", base)
+	h.sync()
+	if err := os.RemoveAll(h.local); err != nil {
+		t.Fatal(err)
 	}
-
-	if err := client.Upload(ctx, session, "/iCloud/docs/c.txt", bytes.NewReader([]byte("x")), 1); err != nil {
-		t.Fatalf("seed upload: %v", err)
+	h.client.ResetOps()
+	if _, err := h.syncErr(); err == nil {
+		t.Fatal("expected an error for a missing local root")
 	}
-
-	tmp := t.TempDir()
-	localRoot := filepath.Join(tmp, "local")
-	_ = os.MkdirAll(localRoot, 0o700)
-	dbPath := filepath.Join(tmp, "state.db")
-	state, err := stateindex.Open(dbPath)
-	if err != nil {
-		t.Fatalf("open state: %v", err)
+	if h.client.Ops().Deletes != 0 {
+		t.Fatal("remote files deleted because the local root vanished")
 	}
-	t.Cleanup(func() { _ = state.Close() })
+}
 
-	mt := time.Now().Truncate(time.Second)
-	if err := state.Put("docs", "c.txt", stateindex.Record{LocalModified: mt, LocalSize: 1, RemoteModified: mt}); err != nil {
-		t.Fatalf("seed state: %v", err)
-	}
-
-	trashDir := filepath.Join(tmp, "trash")
-	mgr := trash.New(trashDir, 30*24*time.Hour)
-
-	runner := NewRunner(client, state, mgr, 0)
-	if err := runner.SyncPair(ctx, "docs", localRoot, "/iCloud/docs", session); err != nil {
-		t.Fatalf("SyncPair: %v", err)
-	}
-
-	_, err = client.Fetch(ctx, session, "/iCloud/docs/c.txt")
+func TestRunnerMissingRemoteRootIsAnError(t *testing.T) {
+	h := newHarness(t)
+	r := NewRunner(h.client, h.state, trash.New(h.trashDir, 0), 0)
+	_, err := r.SyncPair(h.ctx, "docs", h.local, "/does/not/exist", h.session)
 	if !errors.Is(err, apiclient.ErrNotFound) {
-		t.Fatalf("expected remote delete, got fetch err = %v", err)
+		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
+}
 
-	if _, err := state.Get("docs", "c.txt"); err == nil {
-		t.Fatal("state record should be deleted")
+func TestRunnerDryRunChangesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("up.txt", "u", base)
+	h.writeRemote("down.txt", "d", base)
+	h.client.ResetOps()
+	rep, err := h.syncErr(WithDryRun(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Planned) != 2 || rep.Changes() != 0 {
+		t.Fatalf("planned=%v report=%s", rep.Planned, rep)
+	}
+	if ops := h.client.Ops(); ops.Uploads+ops.Fetches+ops.Deletes+ops.Mkdirs != 0 {
+		t.Fatalf("dry run touched the server: %+v", ops)
+	}
+	if _, ok := h.readLocal("down.txt"); ok {
+		t.Fatal("dry run wrote a local file")
+	}
+	n := 0
+	_ = h.state.ForEach("docs", func(string, stateindex.Record) error { n++; return nil })
+	if n != 0 {
+		t.Fatalf("dry run wrote %d state records", n)
+	}
+}
+
+func TestRunnerSkipsOversizedFiles(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("big.bin", strings.Repeat("x", 100), base)
+	h.writeLocal("small.bin", "x", base)
+	r := NewRunner(h.client, h.state, trash.New(h.trashDir, 0), 10)
+	rep, err := r.SyncPair(h.ctx, "docs", h.local, remoteRoot, h.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Uploaded != 1 || len(rep.Skipped) != 1 || !strings.HasPrefix(rep.Skipped[0], "big.bin") {
+		t.Fatalf("report = %s skipped=%v", rep, rep.Skipped)
+	}
+	if _, ok := h.readRemote("big.bin"); ok {
+		t.Fatal("oversized file uploaded")
+	}
+}
+
+func TestRunnerHiddenFilesAreOptIn(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal(".obsidian/app.json", "{}", base)
+	h.writeLocal("note.md", "n", base)
+	h.sync()
+	if _, ok := h.readRemote(".obsidian/app.json"); ok {
+		t.Fatal("hidden file synced without include_hidden")
+	}
+	h.sync(WithIncludeHidden(true))
+	if got, _ := h.readRemote(".obsidian/app.json"); got != "{}" {
+		t.Fatalf("hidden file not synced with include_hidden: %q", got)
+	}
+}
+
+func TestRunnerContinuesPastPerFileErrors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read 0000 files")
+	}
+	h := newHarness(t)
+	h.writeLocal("ok.txt", "fine", base)
+	h.writeLocal("locked.txt", "nope", base)
+	if err := os.Chmod(filepath.Join(h.local, "locked.txt"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(h.local, "locked.txt"), 0o644) })
+	rep, err := h.syncErr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Uploaded != 1 || len(rep.Errors) != 1 || rep.Errors[0].Path != "locked.txt" {
+		t.Fatalf("report = %s errors=%v", rep, rep.Errors)
+	}
+}
+
+func TestRunnerFailedReplaceDoesNotTurnIntoALocalDelete(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("f.txt", "v1", base)
+	h.sync()
+	// Worst case of a replace: the old iCloud copy is already gone
+	// (Recently Deleted) and the new one was never committed.
+	if err := h.client.Delete(h.ctx, h.session, remoteRoot+"/f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	h.writeLocal("f.txt", "v2", tA)
+	// Fail only the upload: the walk is the first request of the pass.
+	h.client.FailRequestsAfter(1, 1)
+	rep, err := h.syncErr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Errors) != 1 {
+		t.Fatalf("expected one failed upload, got %s %v", rep, rep.Errors)
+	}
+	h.sync()
+	if got, ok := h.readLocal("f.txt"); !ok || got != "v2" {
+		t.Fatalf("local file lost after failed upload: %q %v", got, ok)
+	}
+	if got, _ := h.readRemote("f.txt"); got != "v2" {
+		t.Fatalf("remote = %q, want v2", got)
+	}
+}
+
+func TestRunnerUploadsZeroByteFiles(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("empty.txt", "", base)
+	h.sync()
+	if got, ok := h.readRemote("empty.txt"); !ok || got != "" {
+		t.Fatalf("remote empty.txt = %q %v", got, ok)
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerFirstSyncAdoptsIdenticalFiles(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("same.txt", "12345", base)
+	h.writeRemote("same.txt", "12345", base)
+	h.client.ResetOps()
+	rep := h.sync()
+	if rep.Recorded != 1 || h.client.Ops().Uploads+h.client.Ops().Fetches != 0 {
+		t.Fatalf("identical file transferred: %s ops=%+v", rep, h.client.Ops())
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerTypeMismatchIsReportedNotApplied(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("x", "file", base)
+	h.writeRemote("x/inner.txt", "dir", base)
+	rep, err := h.syncErr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Errors) == 0 || rep.Errors[0].Path != "x" {
+		t.Fatalf("errors = %v", rep.Errors)
+	}
+	if got, _ := h.readLocal("x"); got != "file" {
+		t.Fatalf("local x clobbered: %q", got)
 	}
 }

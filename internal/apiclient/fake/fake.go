@@ -50,6 +50,29 @@ type Server struct {
 	requestCount   int
 	rateLimitEvery int
 	failNextN      int
+	failSkip       int
+
+	ops Ops
+}
+
+// Ops counts successful mutating/transfer calls, so tests can assert that
+// a sync pass did (or did not) touch the server.
+type Ops struct {
+	Lists, Fetches, Uploads, Mkdirs, Deletes int
+}
+
+// Ops returns a snapshot of the operation counters.
+func (s *Server) Ops() Ops {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ops
+}
+
+// ResetOps zeroes the operation counters.
+func (s *Server) ResetOps() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ops = Ops{}
 }
 
 // NewServer returns an empty fake server with no registered accounts.
@@ -101,6 +124,15 @@ func (s *Server) FailNextRequests(n int) {
 	s.failNextN = n
 }
 
+// FailRequestsAfter lets the next skip calls through, then makes the n
+// calls after them return apiclient.ErrTransient.
+func (s *Server) FailRequestsAfter(skip, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failSkip = skip
+	s.failNextN = n
+}
+
 // ExpireSession invalidates session so that any subsequent call using it
 // returns apiclient.ErrSessionExpired, simulating a trust-token/session
 // expiry the real API might impose.
@@ -118,6 +150,10 @@ func (s *Server) nextInjectedError() error {
 
 	s.requestCount++
 
+	if s.failSkip > 0 {
+		s.failSkip--
+		return nil
+	}
 	if s.failNextN > 0 {
 		s.failNextN--
 		return apiclient.ErrTransient
@@ -156,9 +192,11 @@ func cleanPath(p string) string {
 	return cp
 }
 
-func etagFor(content []byte) string {
-	sum := sha256.Sum256(content)
-	return hex.EncodeToString(sum[:])[:16]
+func etagFor(content []byte, mtime time.Time) string {
+	h := sha256.New()
+	h.Write(content)
+	fmt.Fprint(h, mtime.UnixNano())
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Authenticate implements apiclient.Client.
@@ -218,6 +256,7 @@ func (s *Server) List(ctx context.Context, session apiclient.Session, p string) 
 		}
 	}
 
+	s.ops.Lists++
 	var out []apiclient.Item
 	for itemPath, it := range acct.fs {
 		if path.Dir(itemPath) == target {
@@ -257,14 +296,57 @@ func (s *Server) Fetch(ctx context.Context, session apiclient.Session, p string)
 		return nil, fmt.Errorf("apiclient/fake: %s is a directory", target)
 	}
 
-	return io.NopCloser(bytes.NewReader(it.content)), nil
+	s.mu.Lock()
+	s.ops.Fetches++
+	data := append([]byte(nil), it.content...)
+	s.mu.Unlock()
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 // Upload implements apiclient.Client. Missing parent directories are
-// created implicitly, matching how a real filesystem-backed sync target
-// behaves; iSync's own folder-pair setup is responsible for ensuring the
-// configured iCloud Drive root actually exists before registering a pair.
-func (s *Server) Upload(ctx context.Context, session apiclient.Session, p string, content io.Reader, size int64) error {
+// created implicitly, like the real client does. modTime is stored with
+// one-second precision, as iCloud Drive reports it.
+func (s *Server) Upload(ctx context.Context, session apiclient.Session, p string, content io.Reader, size int64, modTime time.Time) (apiclient.Item, error) {
+	if err := s.nextInjectedError(); err != nil {
+		return apiclient.Item{}, err
+	}
+	acct, err := s.resolveSession(session)
+	if err != nil {
+		return apiclient.Item{}, err
+	}
+
+	data, err := io.ReadAll(content)
+	if err != nil {
+		return apiclient.Item{}, fmt.Errorf("apiclient/fake: reading upload content: %w", err)
+	}
+
+	target := cleanPath(p)
+	if modTime.IsZero() {
+		modTime = time.Now()
+	}
+	mtime := modTime.Truncate(time.Second).UTC()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if it, ok := acct.fs[target]; ok && it.isDir {
+		return apiclient.Item{}, fmt.Errorf("apiclient/fake: %s is a directory", target)
+	}
+	ensureParentDirs(acct.fs, target)
+
+	it := &item{
+		isDir:   false,
+		content: data,
+		mtime:   mtime,
+		etag:    etagFor(data, mtime),
+	}
+	acct.fs[target] = it
+	s.ops.Uploads++
+	return apiclient.Item{Path: target, Size: int64(len(data)), ModifiedTime: mtime, ETag: it.etag}, nil
+}
+
+// Mkdir implements apiclient.Client.
+func (s *Server) Mkdir(ctx context.Context, session apiclient.Session, p string) error {
 	if err := s.nextInjectedError(); err != nil {
 		return err
 	}
@@ -272,25 +354,18 @@ func (s *Server) Upload(ctx context.Context, session apiclient.Session, p string
 	if err != nil {
 		return err
 	}
-
-	data, err := io.ReadAll(content)
-	if err != nil {
-		return fmt.Errorf("apiclient/fake: reading upload content: %w", err)
-	}
-
 	target := cleanPath(p)
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	ensureParentDirs(acct.fs, target)
-
-	acct.fs[target] = &item{
-		isDir:   false,
-		content: data,
-		mtime:   time.Now(),
-		etag:    etagFor(data),
+	if it, ok := acct.fs[target]; ok {
+		if !it.isDir {
+			return fmt.Errorf("apiclient/fake: %s is a file", target)
+		}
+		return nil
 	}
+	ensureParentDirs(acct.fs, target)
+	acct.fs[target] = &item{isDir: true, mtime: time.Now()}
+	s.ops.Mkdirs++
 	return nil
 }
 
@@ -332,6 +407,7 @@ func (s *Server) Delete(ctx context.Context, session apiclient.Session, p string
 			delete(acct.fs, itemPath)
 		}
 	}
+	s.ops.Deletes++
 	return nil
 }
 

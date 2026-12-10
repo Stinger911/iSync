@@ -44,7 +44,13 @@ func TestDiff(t *testing.T) {
 		{"local deleted", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, Observation{}, obsEtag(t0, "e0"), ActionDeleteRemote},
 		{"both deleted", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, Observation{}, Observation{}, ActionNoOp},
 		{"both unchanged, hash match", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obsHash(t0, 10, "h0"), obsEtag(t0, "e0"), ActionNoOp},
-		{"both unchanged, same-size rewrite", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obsHash(t0, 10, "h1"), obsEtag(t0, "e0"), ActionUpload},
+		{"same-size rewrite with new mtime", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obsHash(t1, 10, "h1"), obsEtag(t0, "e0"), ActionUpload},
+		{"touched, same content", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obsHash(t1, 10, "h0"), obsEtag(t0, "e0"), ActionRecord},
+		{"unchanged size and mtime needs no hash", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obs(t0, 10), obsEtag(t0, "e0"), ActionNoOp},
+		{"first sync, identical on both sides", Record{}, obs(t1, 10), obs(t1, 10), ActionRecord},
+		{"first sync, differing sizes, remote newer", Record{}, obs(t1, 10), obs(t2, 12), ActionConflictRemoteWins},
+		{"deleted in iCloud but edited locally", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, obsHash(t1, 12, "h1"), Observation{}, ActionUpload},
+		{"deleted locally but edited in iCloud", Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}, Observation{}, obsEtag(t1, "e1"), ActionDownload},
 	}
 
 	for _, tc := range tests {
@@ -65,8 +71,8 @@ func TestDiff(t *testing.T) {
 
 func TestDiffRequiresHashWhenAmbiguous(t *testing.T) {
 	prior := Record{LocalModified: t0, LocalSize: 10, LocalHash: "h0", RemoteModified: t0, RemoteETag: "e0"}
-	// Same size and mtime as prior, but no current hash supplied.
-	local := obs(t0, 10)
+	// Same size as prior but a new mtime, and no current hash supplied.
+	local := obs(t1, 10)
 	_, err := Diff(prior, local, obsEtag(t0, "e0"), "file.txt")
 	if !errors.Is(err, ErrHashRequired) {
 		t.Fatalf("Diff() error = %v, want ErrHashRequired", err)

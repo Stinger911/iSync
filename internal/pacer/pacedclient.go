@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/Stinger911/iSync/internal/apiclient"
 )
@@ -118,7 +119,7 @@ func (c *pacedClient) Fetch(ctx context.Context, session apiclient.Session, path
 	return rc, err
 }
 
-func (c *pacedClient) Upload(ctx context.Context, session apiclient.Session, path string, content io.Reader, size int64) error {
+func (c *pacedClient) Upload(ctx context.Context, session apiclient.Session, path string, content io.Reader, size int64, modTime time.Time) (apiclient.Item, error) {
 	// An io.Reader is normally one-shot. Retrying it by reading the full
 	// file into memory would make the configured 10 GiB maximum-file size
 	// an equally large memory allocation. Retry only when the caller gave
@@ -131,20 +132,61 @@ func (c *pacedClient) Upload(ctx context.Context, session apiclient.Session, pat
 		var err error
 		start, err = seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return err
+			return apiclient.Item{}, err
 		}
 	} else {
 		policy.MaxAttempts = 1
 	}
 
-	return do(ctx, policy, func(ctx context.Context) error {
+	var item apiclient.Item
+	err := do(ctx, policy, func(ctx context.Context) error {
 		if rewindable {
 			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
 				return err
 			}
 		}
-		return c.underlying.Upload(ctx, session, path, content, size)
+		var err error
+		item, err = c.underlying.Upload(ctx, session, path, content, size, modTime)
+		return err
 	})
+	return item, err
+}
+
+func (c *pacedClient) Mkdir(ctx context.Context, session apiclient.Session, path string) error {
+	return do(ctx, c.policy, func(ctx context.Context) error {
+		return c.underlying.Mkdir(ctx, session, path)
+	})
+}
+
+// Walk lists a subtree, using the backend's batched Walk when it has one
+// and paced per-folder List calls otherwise.
+func (c *pacedClient) Walk(ctx context.Context, session apiclient.Session, root string) ([]apiclient.Item, error) {
+	w, ok := c.underlying.(apiclient.Walker)
+	if !ok {
+		return apiclient.WalkByList(ctx, c, session, root)
+	}
+	var items []apiclient.Item
+	err := do(ctx, c.policy, func(ctx context.Context) error {
+		var err error
+		items, err = w.Walk(ctx, session, root)
+		return err
+	})
+	return items, err
+}
+
+// Refresh renews the session when the backend supports it.
+func (c *pacedClient) Refresh(ctx context.Context, session apiclient.Session) (apiclient.Session, error) {
+	r, ok := c.underlying.(apiclient.Refresher)
+	if !ok {
+		return session, nil
+	}
+	var out apiclient.Session
+	err := do(ctx, c.policy, func(ctx context.Context) error {
+		var err error
+		out, err = r.Refresh(ctx, session)
+		return err
+	})
+	return out, err
 }
 
 func (c *pacedClient) Delete(ctx context.Context, session apiclient.Session, path string) error {
@@ -153,4 +195,8 @@ func (c *pacedClient) Delete(ctx context.Context, session apiclient.Session, pat
 	})
 }
 
-var _ apiclient.Client = (*pacedClient)(nil)
+var (
+	_ apiclient.Client    = (*pacedClient)(nil)
+	_ apiclient.Walker    = (*pacedClient)(nil)
+	_ apiclient.Refresher = (*pacedClient)(nil)
+)

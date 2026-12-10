@@ -24,11 +24,18 @@ type Item struct {
 }
 
 // Session holds whatever the real client needs to make authenticated
-// requests after a successful login (session cookie, trust token, etc.).
-// Its concrete shape is defined by internal/credstore; apiclient only
-// passes it through opaquely.
+// requests after a successful login (session cookies, trust token, etc.).
+// Its concrete shape is defined by the implementation; callers persist it
+// (encrypted, via internal/credstore) and pass it back opaquely.
 type Session struct {
 	Raw []byte
+}
+
+// TrustedPhone is a phone number Apple can send a 2FA code to.
+type TrustedPhone struct {
+	ID     int
+	Number string // obfuscated, as Apple shows it (e.g. "+48 ••• ••• •79")
+	Mode   string // "sms" or "voice"
 }
 
 // TwoFactorChallenge is returned by Authenticate when Apple requires an
@@ -37,6 +44,18 @@ type TwoFactorChallenge struct {
 	// Submit completes the challenge with the code the user received on
 	// a trusted device, returning the now-authenticated Session.
 	Submit func(ctx context.Context, code string) (Session, error)
+
+	// Phones lists the account's trusted phone numbers. Empty when the
+	// backend does not support SMS delivery.
+	Phones []TrustedPhone
+
+	// RequestSMS asks Apple to send a code to the phone with the given
+	// ID. Nil when SMS delivery is unsupported.
+	RequestSMS func(ctx context.Context, phoneID int) error
+
+	// SubmitSMS completes the challenge with a code received by SMS.
+	// Nil when SMS delivery is unsupported.
+	SubmitSMS func(ctx context.Context, phoneID int, code string) (Session, error)
 }
 
 // Client is the narrow interface the sync engine and CLI depend on. It
@@ -54,9 +73,30 @@ type Client interface {
 	// Fetch streams the content of the file at path.
 	Fetch(ctx context.Context, session Session, path string) (io.ReadCloser, error)
 
-	// Upload sends content as the file at path, creating or replacing it.
-	Upload(ctx context.Context, session Session, path string, content io.Reader, size int64) error
+	// Upload sends content as the file at path, creating or replacing it
+	// and creating missing parent folders. modTime is recorded as the
+	// remote modification time. It returns the remote item as stored.
+	Upload(ctx context.Context, session Session, path string, content io.Reader, size int64, modTime time.Time) (Item, error)
+
+	// Mkdir creates the folder at path and any missing parents. It is not
+	// an error if the folder already exists.
+	Mkdir(ctx context.Context, session Session, path string) error
 
 	// Delete removes the file or folder at path.
 	Delete(ctx context.Context, session Session, path string) error
+}
+
+// Walker is implemented by clients that can list a whole subtree more
+// efficiently than one List call per folder. Walk returns every
+// descendant of root (not root itself), with paths spelled under root.
+type Walker interface {
+	Walk(ctx context.Context, session Session, root string) ([]Item, error)
+}
+
+// Refresher is implemented by clients that can renew a stored session
+// without user interaction (re-validating cookies or exchanging the
+// long-lived session token). It returns ErrSessionExpired when the user
+// has to log in again.
+type Refresher interface {
+	Refresh(ctx context.Context, session Session) (Session, error)
 }

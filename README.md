@@ -15,22 +15,29 @@ on disk.
 
 ## What it does
 
-- `isync login` — authenticate with an Apple ID (interactive 2FA supported).
-- `isync add <icloud-path> <local-path>` — register a folder pair.
-- `isync list` / `isync remove <pair-id>` — manage pairs.
+- `isync login` — sign in with an Apple ID (trusted-device push or SMS 2FA).
+- `isync ls [icloud-path]` — browse iCloud Drive to find the folder you want.
+- `isync add <id> <local-dir> <icloud-path> [--include-hidden]` — register a folder pair.
+- `isync list` / `isync remove <id>` — manage pairs.
+- `isync sync [id] [--dry-run]` — run one pass now; `--dry-run` only shows the plan.
 - `isync status` — read the daemon's live status snapshot.
-- `isync sync [pair-id]` — run a one-off sync from the CLI.
-- `isyncd` — background daemon (systemd `ExecStart` target) that watches local
-  folders and polls iCloud adaptively.
+- `isyncd` (or `isync daemon`) — background daemon (systemd `ExecStart` target)
+  that watches local folders and polls iCloud adaptively.
 
 Sync decisions:
 
-- New/changed files are uploaded or downloaded.
+- New/changed files are uploaded or downloaded; modification times are kept.
+- Files identical on both sides (e.g. on the first sync of an existing copy)
+  are recorded without transferring anything.
 - Deletes are propagated after confirming the missing side was previously synced;
   the deleted copy is moved to a local trash/quarantine directory, not unlinked.
+- A pass that would delete most of a pair's synced files is refused
+  (`--allow-mass-delete` overrides it for a one-off `isync sync`).
 - Conflicts (both sides changed) resolve via last-write-wins by modification
   timestamp; the losing version ends up in trash.
 - Files above the configured max size (default 10 GiB) are skipped and flagged.
+- Dot-files and dot-folders are skipped unless the pair has `--include-hidden`
+  (needed for an Obsidian vault's `.obsidian/` settings).
 
 ## Quick start
 
@@ -45,28 +52,9 @@ make install
 
 This builds static `isync` and `isyncd` binaries into `~/.local/bin`, installs
 `systemd/isyncd.service` as a user unit, and creates the iSync config/state
- directories.
+directories.
 
-### 2. Set the master passphrase
-
-The daemon needs your iSync master passphrase at startup. With systemd:
-
-```bash
-mkdir -p ~/.config/isync
-install -m 0600 /dev/null ~/.config/isync/master-passphrase
-# Edit the file and write your passphrase on a single line.
-systemctl --user daemon-reload
-systemctl --user enable --now isyncd
-```
-
-Without systemd, set the environment variable before running the daemon:
-
-```bash
-export ISYNC_MASTER_PASSPHRASE="your-passphrase"
-isyncd
-```
-
-### 3. Log in
+### 2. Log in
 
 ```bash
 isync login
@@ -74,32 +62,54 @@ isync login
 
 You will be prompted for:
 
-- Apple ID
-- Apple ID password
-- 2FA code (if required)
-- iSync master passphrase
+- Apple ID and password
+- a new iSync master passphrase (twice; it encrypts the stored login)
+- the 2FA code shown on your Apple devices — or type `sms` to get it by text
 
-Your credentials are encrypted with `age`+scrypt and stored at
-`~/.config/isync/credentials.age`. The session token is stored inside the same
-encrypted file so the daemon can resume after a restart.
+Your Apple ID and session are encrypted with `age`+scrypt and stored at
+`~/.config/isync/credentials.age`. The password itself is not stored; the
+session lasts as long as Apple's trust token (typically weeks to months).
 
-### 4. Add a folder pair
+### 3. Add a folder pair
 
 ```bash
-mkdir -p ~/iCloudDocuments
-isync add documents ~/iCloudDocuments
-# Enter the iCloud Drive path when prompted, e.g. /Documents
+isync ls /                                   # find the iCloud folder
+isync add documents ~/iCloudDocuments /Documents
+isync sync documents --dry-run               # preview the first sync
+isync sync documents                         # run it once in the foreground
 ```
 
-### 5. Start the daemon
+App folders are listed under their container name. For example, the Obsidian
+vault "Obsidian" is:
 
 ```bash
-systemctl --user start isyncd
+isync add obsidian ~/Obsidian /iCloud~md~obsidian/Obsidian --include-hidden
+```
+
+### 4. Start the daemon
+
+The daemon reads the master passphrase from
+`~/.config/isync/master-passphrase` (one line, mode 0600):
+
+```bash
+install -m 0600 /dev/null ~/.config/isync/master-passphrase
+$EDITOR ~/.config/isync/master-passphrase
+systemctl --user enable --now isyncd
 isync status
 ```
 
-After a short delay (baseline poll 60 s, or faster after local/remote
-activity), files begin syncing in both directions.
+To keep the daemon running while you are logged out:
+`loginctl enable-linger $USER`.
+
+Without systemd, set the environment variable and run it in the foreground:
+
+```bash
+export ISYNC_MASTER_PASSPHRASE="your-passphrase"
+isyncd
+```
+
+Local changes sync after a 3-second quiet period; iCloud changes are picked up
+by polling (60 s baseline, 15 s after recent activity, 5 min when idle).
 
 ## Configuration
 
@@ -119,6 +129,7 @@ id = "documents"
 icloud_path = "/Documents"
 local_path = "/home/user/iCloudDocuments"
 enabled = true
+include_hidden = false   # sync dot-files/dot-folders too
 ```
 
 Settings not present in the file use built-in defaults.
@@ -147,15 +158,25 @@ Shows health, per-pair last-sync time, errors, and recent pacer state.
 
 ### Re-authentication required
 
-If the session or trust token expires, `isync status` will show an auth error
-and sync stops. Run:
+If the session or trust token expires, `isync status` shows "iCloud login
+required" and syncing pauses. Run:
 
 ```bash
 isync login
-systemctl --user restart isyncd
 ```
 
-The daemon never silently retries auth failures forever.
+The running daemon notices the new login and resumes; no restart is needed.
+It never retries a rejected login on its own.
+
+### Debugging Apple API problems
+
+`ISYNC_DEBUG_HTTP=1 isync ls /` prints each request's method, URL and status
+(no bodies, cookies or tokens). Use it when Apple changes something.
+
+### "in use by another iSync process"
+
+`isync sync` and the daemon share the state database; stop the daemon
+(`systemctl --user stop isyncd`) before a manual sync.
 
 ### Oversized files
 
@@ -179,8 +200,10 @@ remote deletes.
 
 - Credentials and session tokens are encrypted with `age` using a scrypt-derived
   key from your master passphrase. No passwords or tokens are written to logs.
-- The daemon obtains the passphrase via systemd `LoadCredential=` or the
-  `ISYNC_MASTER_PASSPHRASE` environment variable; it does not need a TTY.
+- The daemon obtains the passphrase from `$ISYNC_MASTER_PASSPHRASE`,
+  the file named by `$ISYNC_MASTER_PASSPHRASE_FILE`, systemd
+  `LoadCredential=master-passphrase:...`, or `~/.config/isync/master-passphrase`
+  (refused if readable by other users); it does not need a TTY.
 - No telemetry is collected. The only network traffic is to Apple's own API
   endpoints required to perform sync.
 
@@ -190,17 +213,24 @@ remote deletes.
 make build    # builds bin/isync and bin/isyncd
 make test     # go test ./... -race -cover
 make vet      # go vet ./...
+make e2e      # real binaries + daemon as a systemd user unit, against a fake Apple API
 make install  # install to ~/.local and register systemd unit
 ```
 
-All automated tests run against an in-memory fake iCloud API server. Manual
-real-API smoke testing with a throwaway Apple ID is required before any
-release.
+Automated tests never talk to Apple. `internal/apiclient/real/appletest` is an
+HTTP fake of Apple's auth, setup and Drive web endpoints (SRP, 2FA, cookie
+rotation, session expiry); the real client is tested against it, and
+`scripts/e2e.sh` points the built binaries at it with the
+`ISYNC_DEV_APPLE_AUTH/_SETUP/_HOME` variables. Manual real-API smoke testing
+with a real Apple ID is still required before any release.
 
 ## Architecture
 
-- `cmd/isync` — CLI entrypoint.
-- `cmd/isyncd` — daemon entrypoint.
+- `cmd/isync`, `cmd/isyncd` — entrypoints; both call `internal/cli`.
+- `cmd/isync-import` — imports a pyicloud session JSON into the credential file.
+- `internal/cli` — command implementations.
+- `internal/auth` — passphrase sources and session persistence.
+- `internal/daemon` — wires watcher, poller, runner and status together.
 - `internal/apiclient` — shared client interface; `real` talks to Apple, `fake`
   is used in tests.
 - `internal/syncengine` — diff/conflict/transfer decision logic.
@@ -212,7 +242,7 @@ release.
 - `internal/credstore` — `age`-encrypted credential file.
 - `internal/ipc` — atomic status snapshot file.
 - `systemd/isyncd.service` — user unit template.
-- `scripts/install.sh` — install script.
+- `scripts/install.sh` — install script; `scripts/e2e.sh` — end-to-end test.
 
 ## License
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/Stinger911/iSync/internal/apiclient"
 )
@@ -86,7 +87,7 @@ func TestUploadFetchRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	content := []byte("hello iSync")
-	if err := s.Upload(ctx, session, "/Documents/notes.txt", bytesReader(content), int64(len(content))); err != nil {
+	if _, err := s.Upload(ctx, session, "/Documents/notes.txt", bytesReader(content), int64(len(content)), time.Now()); err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
 
@@ -112,7 +113,7 @@ func TestUpload_CreatesImplicitParentDirs(t *testing.T) {
 	ctx := context.Background()
 
 	content := []byte("x")
-	if err := s.Upload(ctx, session, "/A/B/C/file.txt", bytesReader(content), 1); err != nil {
+	if _, err := s.Upload(ctx, session, "/A/B/C/file.txt", bytesReader(content), 1, time.Now()); err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
 
@@ -159,8 +160,8 @@ func TestDelete_RemovesFileAndDescendants(t *testing.T) {
 	session := authenticate(t, s, "user@example.com", "hunter2")
 	ctx := context.Background()
 
-	_ = s.Upload(ctx, session, "/Folder/a.txt", bytesReader([]byte("a")), 1)
-	_ = s.Upload(ctx, session, "/Folder/sub/b.txt", bytesReader([]byte("b")), 1)
+	_, _ = s.Upload(ctx, session, "/Folder/a.txt", bytesReader([]byte("a")), 1, time.Now())
+	_, _ = s.Upload(ctx, session, "/Folder/sub/b.txt", bytesReader([]byte("b")), 1, time.Now())
 
 	if err := s.Delete(ctx, session, "/Folder"); err != nil {
 		t.Fatalf("Delete() error = %v", err)

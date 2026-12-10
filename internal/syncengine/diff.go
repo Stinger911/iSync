@@ -38,6 +38,11 @@ const (
 	// side has the newer modification time (last-write-wins): upload the
 	// local version over the remote.
 	ActionConflictLocalWins
+
+	// ActionRecord means the content already matches; only the state
+	// record needs updating (a touched-but-unchanged local file, or a file
+	// found identical on both sides during a first sync).
+	ActionRecord
 )
 
 // String returns a human-readable name for the action.
@@ -57,6 +62,8 @@ func (a Action) String() string {
 		return "conflict-remote-wins"
 	case ActionConflictLocalWins:
 		return "conflict-local-wins"
+	case ActionRecord:
+		return "record"
 	default:
 		return "unknown"
 	}
@@ -85,6 +92,9 @@ type Observation struct {
 	Hash string
 	// ETag is the remote-side checksum/etag, when known.
 	ETag string
+	// IsDir reports a directory. Diff only handles files; the runner
+	// reconciles directories separately.
+	IsDir bool
 }
 
 // Record is the last-known, in-sync state for a path, persisted by
@@ -99,10 +109,10 @@ type Record struct {
 }
 
 // ErrHashRequired is returned by Diff when a definitive local-change
-// answer needs the current content hash (local Size and Modified are
-// unchanged from the last record, but the content may still differ — a
-// same-size, same-second rewrite). The caller computes the hash, sets it
-// on the observation, and retries.
+// answer needs the current content hash: the local size is unchanged but
+// the modification time differs, which may be a no-op touch (INTENT.md:
+// hash only when size or mtime differ). The caller computes the hash,
+// sets it on the observation, and retries.
 var ErrHashRequired = errors.New("syncengine: content hash required to decide")
 
 // Diff decides what to do for a single path, given the last-known record
@@ -126,15 +136,35 @@ func Diff(prior Record, local, remote Observation, path string) (Decision, error
 	// a missing remote file means the local copy must be deleted.
 	if !localExists && remoteExists {
 		if !prior.LocalModified.IsZero() {
+			// Deleted locally. If iCloud changed meanwhile, the edit wins
+			// over the delete: bring it back rather than destroy it.
+			if remoteChangedSince(prior, remote) {
+				return decision(ActionDownload), nil
+			}
 			return decision(ActionDeleteRemote), nil
 		}
 		return decision(ActionDownload), nil // new remote file
 	}
 	if localExists && !remoteExists {
 		if !prior.RemoteModified.IsZero() {
+			// Deleted in iCloud; a local edit since the last sync wins.
+			changed, err := localChangedSince(prior, local)
+			if err != nil {
+				return Decision{}, err
+			}
+			if changed {
+				return decision(ActionUpload), nil
+			}
 			return decision(ActionDeleteLocal), nil
 		}
 		return decision(ActionUpload), nil // new local file
+	}
+
+	// First sight of a file present on both sides: if size and mtime agree
+	// it is the same file; adopt it instead of transferring.
+	if prior.LocalModified.IsZero() && prior.RemoteModified.IsZero() &&
+		local.Size == remote.Size && absDuration(local.Modified.Sub(remote.Modified)) <= time.Second {
+		return decision(ActionRecord), nil
 	}
 
 	// Both sides present. Determine change status per side.
@@ -146,6 +176,9 @@ func Diff(prior Record, local, remote Observation, path string) (Decision, error
 
 	switch {
 	case !localChanged && !remoteChanged:
+		if !local.Modified.Equal(prior.LocalModified) {
+			return decision(ActionRecord), nil // touched, same content
+		}
 		return decision(ActionNoOp), nil
 	case localChanged && !remoteChanged:
 		return decision(ActionUpload), nil
@@ -163,19 +196,30 @@ func Diff(prior Record, local, remote Observation, path string) (Decision, error
 	}
 }
 
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
 // localChangedSince reports whether the local observation differs from the
-// last-known record. If Size and Modified are unchanged but the hash is
-// absent, it returns ErrHashRequired rather than guessing.
+// last-known record. Size+mtime is the cheap first-pass filter; when only
+// the mtime moved, the content hash decides (a touch is not a change).
 func localChangedSince(prior Record, local Observation) (bool, error) {
 	// Never seen before: any local file counts as a change.
 	if prior.LocalModified.IsZero() {
 		return true, nil
 	}
-	if !local.Modified.Equal(prior.LocalModified) || local.Size != prior.LocalSize {
+	if local.Size != prior.LocalSize {
 		return true, nil
 	}
-	// Size + mtime match; only a content hash can tell us whether the
-	// bytes changed (e.g. a same-size, same-second rewrite).
+	if local.Modified.Equal(prior.LocalModified) {
+		return false, nil
+	}
+	if prior.LocalHash == "" {
+		return true, nil
+	}
 	if local.Hash == "" {
 		return false, ErrHashRequired
 	}

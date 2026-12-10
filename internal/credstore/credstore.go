@@ -54,6 +54,14 @@ func Exists(path string) bool {
 	return err == nil
 }
 
+// testWorkFactor, when non-zero, lowers age's scrypt cost (log2 N) so
+// tests don't spend seconds per save. Set it only via SetTestWorkFactor.
+var testWorkFactor int
+
+// SetTestWorkFactor lowers the scrypt work factor for files written from
+// now on. For tests only: it weakens the encryption.
+func SetTestWorkFactor(logN int) { testWorkFactor = logN }
+
 // Save encrypts creds with passphrase and writes it to path (mode 0600),
 // creating parent directories (mode 0700) as needed. Any existing file at
 // path is overwritten — callers rotating a password should decrypt with
@@ -71,6 +79,9 @@ func Save(path, passphrase string, creds Credentials) error {
 	recipient, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return fmt.Errorf("credstore: deriving encryption key: %w", err)
+	}
+	if testWorkFactor > 0 {
+		recipient.SetWorkFactor(testWorkFactor)
 	}
 
 	var ciphertext bytes.Buffer

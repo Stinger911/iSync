@@ -1,5 +1,6 @@
 [Unit]
-Description=iSync — iCloud Drive folder sync daemon
+Description=iSync - iCloud Drive folder sync
+Documentation=https://github.com/Stinger911/iSync
 After=network-online.target
 Wants=network-online.target
 
@@ -7,17 +8,16 @@ Wants=network-online.target
 Type=simple
 ExecStart=%h/.local/bin/isyncd
 Restart=on-failure
-RestartSec=10
+RestartSec=30
 
-# Load the master passphrase from a systemd credential.
-LoadCredential=master-passphrase:%h/.config/isync/master-passphrase
+# The master passphrase is read from ~/.config/isync/master-passphrase
+# (one line, chmod 600). To keep it elsewhere:
+#   Environment=ISYNC_MASTER_PASSPHRASE_FILE=/path/to/file
 
-# Hardening: minimal privileges for a user service that only touches
-# configurable iSync paths under the user's home directory.
+# Hardening. The daemon must write to your synced folders, which can be
+# anywhere in your home directory, so the home directory stays writable.
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.config/isync %h/.local/share/isync %h/.local/state/isync %t/isync
+ProtectSystem=full
 
 [Install]
 WantedBy=default.target

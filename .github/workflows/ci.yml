@@ -33,11 +33,17 @@ jobs:
 
       - name: Check install script syntax
         if: matrix.goarch == 'amd64'
-        run: bash -n scripts/install.sh
+        run: bash -n scripts/install.sh && bash -n scripts/e2e.sh
 
       - name: Vet
         run: go vet ./...
 
       - name: Test (native arch only)
         if: matrix.goarch == 'amd64'
+        env:
+          CGO_ENABLED: "1" # the race detector needs cgo
         run: go test ./... -race -cover
+
+      - name: End-to-end (fake Apple API, real binaries)
+        if: matrix.goarch == 'amd64'
+        run: ./scripts/e2e.sh

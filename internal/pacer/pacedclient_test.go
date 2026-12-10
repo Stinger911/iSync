@@ -76,7 +76,7 @@ func TestWrap_PassesThroughSuccessfulOperations(t *testing.T) {
 	}
 
 	content := []byte("hello")
-	if err := client.Upload(ctx, session, "/a.txt", stringsReader(content), int64(len(content))); err != nil {
+	if _, err := client.Upload(ctx, session, "/a.txt", stringsReader(content), int64(len(content)), time.Now()); err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
 
@@ -105,7 +105,7 @@ func TestWrap_RetriesRewindableUpload(t *testing.T) {
 
 	backend.FailNextRequests(1)
 	payload := []byte("retry me")
-	if err := client.Upload(ctx, session, "/retry.txt", bytes.NewReader(payload), int64(len(payload))); err != nil {
+	if _, err := client.Upload(ctx, session, "/retry.txt", bytes.NewReader(payload), int64(len(payload)), time.Now()); err != nil {
 		t.Fatalf("Upload() with a rewindable reader: %v", err)
 	}
 }
@@ -122,7 +122,7 @@ func TestWrap_DoesNotRetryOneShotUpload(t *testing.T) {
 
 	backend.FailNextRequests(1)
 	payload := []byte("one shot")
-	err = client.Upload(ctx, session, "/one-shot.txt", stringsReader(payload), int64(len(payload)))
+	_, err = client.Upload(ctx, session, "/one-shot.txt", stringsReader(payload), int64(len(payload)), time.Now())
 	if !errors.Is(err, apiclient.ErrTransient) {
 		t.Fatalf("Upload() with a one-shot reader error = %v, want one unretried ErrTransient", err)
 	}
