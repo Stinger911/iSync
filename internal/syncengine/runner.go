@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Stinger911/iSync/internal/apiclient"
+	"github.com/Stinger911/iSync/internal/exclude"
 	"github.com/Stinger911/iSync/internal/stateindex"
 )
 
@@ -50,6 +51,7 @@ type Runner struct {
 	dryRun          bool
 	allowMassDelete bool
 	includeHidden   bool
+	exclude         *exclude.Matcher
 	logf            func(string, ...any)
 }
 
@@ -69,6 +71,10 @@ func WithAllowMassDelete(v bool) Option { return func(r *Runner) { r.allowMassDe
 
 // WithIncludeHidden syncs dot-files and dot-directories (e.g. .obsidian).
 func WithIncludeHidden(v bool) Option { return func(r *Runner) { r.includeHidden = v } }
+
+// WithExclude leaves paths matching m (see package exclude) untouched on
+// both sides: they are not listed, transferred, or deleted.
+func WithExclude(m *exclude.Matcher) Option { return func(r *Runner) { r.exclude = m } }
 
 // WithLogger receives one line per applied action.
 func WithLogger(fn func(string, ...any)) Option { return func(r *Runner) { r.logf = fn } }
@@ -154,6 +160,9 @@ func (r *Runner) ignored(name string) bool {
 }
 
 func (r *Runner) ignoredPath(rel string) bool {
+	if r.exclude.Match(rel) {
+		return true
+	}
 	for _, part := range strings.Split(rel, "/") {
 		if r.ignored(part) {
 			return true
@@ -343,6 +352,12 @@ func (r *Runner) scanLocal(root string) (map[string]Observation, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
+		if r.exclude.Match(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			out[rel] = Observation{Exists: true, IsDir: true}
 			return nil
@@ -360,10 +375,11 @@ func (r *Runner) scanLocal(root string) (map[string]Observation, error) {
 func (r *Runner) scanRemote(ctx context.Context, session apiclient.Session, root string) (map[string]Observation, error) {
 	var items []apiclient.Item
 	var err error
+	skip := func(rel string) bool { return rel != "" && r.ignoredPath(rel) }
 	if w, ok := r.client.(apiclient.Walker); ok {
-		items, err = w.Walk(ctx, session, root)
+		items, err = w.Walk(ctx, session, root, skip)
 	} else {
-		items, err = walkByList(ctx, r.client, session, root)
+		items, err = walkByList(ctx, r.client, session, root, skip)
 	}
 	if err != nil {
 		return nil, err
@@ -390,7 +406,7 @@ func (r *Runner) scanRemote(ctx context.Context, session apiclient.Session, root
 	return out, nil
 }
 
-func walkByList(ctx context.Context, c Client, session apiclient.Session, root string) ([]apiclient.Item, error) {
+func walkByList(ctx context.Context, c Client, session apiclient.Session, root string, skip func(string) bool) ([]apiclient.Item, error) {
 	var out []apiclient.Item
 	queue := []string{root}
 	for len(queue) > 0 {
@@ -401,6 +417,9 @@ func walkByList(ctx context.Context, c Client, session apiclient.Session, root s
 			return nil, err
 		}
 		for _, it := range items {
+			if it.IsDir && skip(apiclient.RelTo(root, path.Clean("/"+it.Path))) {
+				continue
+			}
 			out = append(out, it)
 			if it.IsDir {
 				queue = append(queue, it.Path)

@@ -120,6 +120,64 @@ func TestEndToEndObsidianVault(t *testing.T) {
 	}
 }
 
+func TestExceptPatterns(t *testing.T) {
+	srv, tmp := setupEnv(t, appletest.Options{AppleID: "me@example.com", Password: "pw"})
+	mt := time.Now()
+	srv.PutFile("/Docs/keep.md", []byte("k"), mt)
+	srv.PutFile("/Docs/Archive/old.md", []byte("o"), mt)
+	srv.PutFile("/Docs/Media/big.mov", []byte("m"), mt)
+	srv.PutFile("/Docs/Media/small.png", []byte("s"), mt)
+	if r := cli(t, "pw\nsecret\nsecret\n", "login", "me@example.com"); r.code != 0 {
+		t.Fatalf("login: %s", r.err)
+	}
+	t.Setenv("ISYNC_MASTER_PASSPHRASE", "secret")
+	local := filepath.Join(tmp, "docs")
+
+	// Repeatable, long and short forms, a full local path, and the em dash
+	// a phone keyboard produces.
+	r := cli(t, "", "add", "docs", local, "/Docs", "-e", "Archive", "\u2014except", local+"/Media/big.mov", "--except", "Archive")
+	if r.code != 0 {
+		t.Fatalf("add: %d %s %s", r.code, r.out, r.err)
+	}
+	if r = cli(t, "", "list"); !strings.Contains(r.out, "except: Archive, Media/big.mov") {
+		t.Fatalf("list: %s", r.out)
+	}
+	if r = cli(t, "", "sync", "--dry-run"); r.code != 0 || strings.Contains(r.out, "Archive") && !strings.Contains(r.out, "except:") {
+		t.Fatalf("dry run: %s %s", r.out, r.err)
+	}
+	if r = cli(t, "", "sync"); r.code != 0 {
+		t.Fatalf("sync: %s %s", r.out, r.err)
+	}
+	for rel, want := range map[string]bool{"keep.md": true, "Media/small.png": true, "Archive/old.md": false, "Media/big.mov": false} {
+		if _, err := os.Stat(filepath.Join(local, rel)); (err == nil) != want {
+			t.Errorf("%s present=%v, want %v", rel, err == nil, want)
+		}
+	}
+
+	// One-off extra exclusion for a run, then edit the pair.
+	if r = cli(t, "", "sync", "-e", "Media", "--dry-run"); r.code != 0 || !strings.Contains(r.out, "except: Archive, Media/big.mov, Media") {
+		t.Fatalf("sync -e: %s %s", r.out, r.err)
+	}
+	if r = cli(t, "", "edit", "docs", "--remove-except", "Archive", "-e", "*.tmp", "--include-hidden=true"); r.code != 0 {
+		t.Fatalf("edit: %s %s", r.out, r.err)
+	}
+	if r = cli(t, "", "list"); !strings.Contains(r.out, "except: Media/big.mov, *.tmp") || !strings.Contains(r.out, "including hidden") {
+		t.Fatalf("list after edit: %s", r.out)
+	}
+	if r = cli(t, "", "sync"); r.code != 0 {
+		t.Fatalf("sync after edit: %s %s", r.out, r.err)
+	}
+	if b, err := os.ReadFile(filepath.Join(local, "Archive/old.md")); err != nil || string(b) != "o" {
+		t.Fatalf("Archive not synced after --remove-except: %v", err)
+	}
+	if r = cli(t, "", "edit", "docs", "-e", "../outside"); r.code == 0 {
+		t.Fatal("pattern outside the folder accepted")
+	}
+	if r = cli(t, "", "edit", "docs", "--clear-except"); r.code != 0 || !strings.Contains(r.out, "except: nothing") {
+		t.Fatalf("clear: %s %s", r.out, r.err)
+	}
+}
+
 func TestLoginWrongPasswordAndWrongPassphrase(t *testing.T) {
 	_, _ = setupEnv(t, appletest.Options{AppleID: "me@example.com", Password: "pw"})
 	if r := cli(t, "nope\nsecret\nsecret\n", "login", "--apple-id", "me@example.com"); r.code == 0 || !strings.Contains(r.err, "rejected") {

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/Stinger911/iSync/internal/config"
 	"github.com/Stinger911/iSync/internal/credstore"
 	"github.com/Stinger911/iSync/internal/daemon"
+	"github.com/Stinger911/iSync/internal/exclude"
 	"github.com/Stinger911/iSync/internal/ipc"
 	"github.com/Stinger911/iSync/internal/pacer"
 	"github.com/Stinger911/iSync/internal/stateindex"
@@ -63,7 +65,7 @@ func Main(args []string, stdio IO) int {
 	defer stop()
 
 	cmds := map[string]func(context.Context, []string) error{
-		"login": a.login, "logout": a.logout, "ls": a.ls, "add": a.add, "remove": a.remove,
+		"login": a.login, "logout": a.logout, "ls": a.ls, "add": a.add, "edit": a.edit, "remove": a.remove,
 		"list": a.list, "status": a.status, "sync": a.sync, "daemon": a.daemon,
 	}
 	switch args[0] {
@@ -108,12 +110,19 @@ func (a *app) usage() {
   login [--apple-id ID]           sign in with your Apple ID (incl. 2FA)
   logout                          remove stored credentials
   ls [ICLOUD-PATH]                list an iCloud Drive folder (default /)
-  add ID LOCAL-DIR ICLOUD-PATH [--include-hidden]
+  add ID LOCAL-DIR ICLOUD-PATH [--include-hidden] [-e PATTERN]...
                                   register a folder pair
+  edit ID [-e PATTERN]... [--remove-except PATTERN]... [--clear-except]
+          [--include-hidden=true|false]
+                                  change a folder pair
   remove ID                       unregister a folder pair
   list                            list folder pairs
-  sync [ID] [--dry-run] [--allow-mass-delete]
+  sync [ID] [--dry-run] [--allow-mass-delete] [-e PATTERN]...
                                   run one sync pass now
+
+-e/--except PATTERN (repeatable) leaves matching files and folders alone on
+both sides: "Archive" matches at any depth, "Projects/old" or "/Archive" only
+from the pair's root; * and ? work within one path component.
   status                          show what the daemon is doing
   daemon                          run the sync daemon in the foreground
   version                         print the version
@@ -129,6 +138,12 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		// Phones and chat apps turn "--" into an em or en dash.
+		for _, dash := range []string{"\u2014", "\u2013"} {
+			if strings.HasPrefix(arg, dash) {
+				arg = "--" + strings.TrimPrefix(arg, dash)
+			}
+		}
 		if arg == "--" {
 			pos = append(pos, args[i+1:]...)
 			break
@@ -447,12 +462,15 @@ func (a *app) ls(ctx context.Context, args []string) error {
 func (a *app) add(ctx context.Context, args []string) error {
 	fs := a.newFlags("add")
 	hidden := fs.Bool("include-hidden", false, "also sync dot-files and dot-folders (e.g. .obsidian)")
+	var except multiFlag
+	fs.Var(&except, "e", "leave PATTERN alone on both sides (repeatable)")
+	fs.Var(&except, "except", "same as -e")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) < 2 || len(pos) > 3 {
-		return errors.New("usage: isync add ID LOCAL-DIR ICLOUD-PATH [--include-hidden]")
+		return errors.New("usage: isync add ID LOCAL-DIR ICLOUD-PATH [--include-hidden] [-e PATTERN]...")
 	}
 	id, localDir := pos[0], pos[1]
 	remote := ""
@@ -490,12 +508,135 @@ func (a *app) add(ctx context.Context, args []string) error {
 			return fmt.Errorf("%s is already synced by pair %q", abs, p.ID)
 		}
 	}
-	cfg.Pairs = append(cfg.Pairs, config.Pair{ID: id, LocalPath: abs, ICloudPath: path.Clean(remote), Enabled: true, IncludeHidden: *hidden})
+	pair := config.Pair{ID: id, LocalPath: abs, ICloudPath: path.Clean(remote), Enabled: true, IncludeHidden: *hidden}
+	if pair.Exclude, err = normalizeExcepts(nil, except, pair); err != nil {
+		return err
+	}
+	cfg.Pairs = append(cfg.Pairs, pair)
 	if err := config.Save(cfgPath, cfg); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.io.Out, "Added pair %q: %s <-> iCloud Drive %s\n", id, abs, path.Clean(remote))
+	if len(pair.Exclude) > 0 {
+		fmt.Fprintf(a.io.Out, "Excluded: %s\n", strings.Join(pair.Exclude, ", "))
+	}
 	fmt.Fprintln(a.io.Out, "Preview the first sync with `isync sync "+id+" --dry-run`.")
+	return nil
+}
+
+// multiFlag collects a repeatable string flag.
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+// normalizeExcepts appends extra patterns to have, after cleaning them.
+// A pattern spelled as a full local path or full iCloud path inside the
+// pair is turned into a root-anchored one; duplicates are dropped.
+func normalizeExcepts(have, extra []string, p config.Pair) ([]string, error) {
+	out := append([]string(nil), have...)
+	seen := map[string]bool{}
+	for _, e := range out {
+		seen[e] = true
+	}
+	for _, raw := range extra {
+		pat := strings.TrimSpace(raw)
+		if filepath.IsAbs(pat) || strings.HasPrefix(pat, "~/") {
+			if strings.HasPrefix(pat, "~/") {
+				if home, err := os.UserHomeDir(); err == nil {
+					pat = filepath.Join(home, pat[2:])
+				}
+			}
+			for _, root := range []string{filepath.Clean(p.LocalPath), path.Clean(p.ICloudPath)} {
+				if rel, ok := strings.CutPrefix(filepath.Clean(pat), root+"/"); ok {
+					pat = "/" + rel
+					break
+				}
+			}
+		}
+		n, err := exclude.Normalize(pat)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func (a *app) edit(ctx context.Context, args []string) error {
+	fs := a.newFlags("edit")
+	var add, drop multiFlag
+	fs.Var(&add, "e", "leave PATTERN alone on both sides (repeatable)")
+	fs.Var(&add, "except", "same as -e")
+	fs.Var(&drop, "remove-except", "stop excluding PATTERN (repeatable)")
+	clear := fs.Bool("clear-except", false, "remove all exclusions")
+	hidden := fs.Bool("include-hidden", false, "sync dot-files and dot-folders (use --include-hidden=false to stop)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: isync edit ID [-e PATTERN]... [--remove-except PATTERN]... [--clear-except] [--include-hidden=true|false]")
+	}
+	cfgPath, err := config.DefaultPath()
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i, p := range cfg.Pairs {
+		if p.ID == pos[0] {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("pair %q not found", pos[0])
+	}
+	p := &cfg.Pairs[idx]
+	if *clear {
+		p.Exclude = nil
+	}
+	if len(drop) > 0 {
+		rm, err := normalizeExcepts(nil, drop, *p)
+		if err != nil {
+			return err
+		}
+		var kept []string
+		for _, e := range p.Exclude {
+			if !slices.Contains(rm, e) {
+				kept = append(kept, e)
+			}
+		}
+		for _, r := range rm {
+			if !slices.Contains(p.Exclude, r) {
+				fmt.Fprintf(a.io.Err, "warning: %q was not excluded\n", r)
+			}
+		}
+		p.Exclude = kept
+	}
+	if p.Exclude, err = normalizeExcepts(p.Exclude, add, *p); err != nil {
+		return err
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "include-hidden" {
+			p.IncludeHidden = *hidden
+		}
+	})
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return err
+	}
+	except := "nothing"
+	if len(p.Exclude) > 0 {
+		except = strings.Join(p.Exclude, ", ")
+	}
+	fmt.Fprintf(a.io.Out, "Pair %q: include hidden files: %v; except: %s\n", p.ID, p.IncludeHidden, except)
+	fmt.Fprintln(a.io.Out, "A running daemon picks this up after `systemctl --user restart isyncd`.")
 	return nil
 }
 
@@ -547,6 +688,9 @@ func (a *app) list(ctx context.Context, args []string) error {
 			extra = ", including hidden files"
 		}
 		fmt.Fprintf(a.io.Out, "%s [%s%s]\n  local:  %s\n  iCloud: %s\n", p.ID, state, extra, p.LocalPath, p.ICloudPath)
+		if len(p.Exclude) > 0 {
+			fmt.Fprintf(a.io.Out, "  except: %s\n", strings.Join(p.Exclude, ", "))
+		}
 	}
 	return nil
 }
@@ -615,6 +759,9 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	fs := a.newFlags("sync")
 	dry := fs.Bool("dry-run", false, "show what would change without changing anything")
 	mass := fs.Bool("allow-mass-delete", false, "allow a pass that deletes most synced files")
+	var except multiFlag
+	fs.Var(&except, "e", "also leave PATTERN alone in this run (repeatable)")
+	fs.Var(&except, "except", "same as -e")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -660,12 +807,26 @@ func (a *app) sync(ctx context.Context, args []string) error {
 	}
 	tr := trash.New(trashPath, time.Duration(cfg.Daemon.TrashRetentionDays)*24*time.Hour)
 
+	for i := range pairs {
+		if pairs[i].Exclude, err = normalizeExcepts(pairs[i].Exclude, except, pairs[i]); err != nil {
+			return err
+		}
+	}
+
 	failed := false
 	for _, p := range pairs {
+		ex, err := exclude.New(p.Exclude)
+		if err != nil {
+			return fmt.Errorf("pair %s: %w", p.ID, err)
+		}
 		runner := syncengine.NewRunner(s.paced, state, tr, int64(cfg.Daemon.MaxFileSize),
 			syncengine.WithDryRun(*dry), syncengine.WithAllowMassDelete(*mass), syncengine.WithIncludeHidden(p.IncludeHidden),
+			syncengine.WithExclude(ex),
 			syncengine.WithLogger(func(f string, args ...any) { fmt.Fprintf(a.io.Out, "  "+f+"\n", args...) }))
 		fmt.Fprintf(a.io.Out, "%s: %s <-> iCloud Drive %s\n", p.ID, p.LocalPath, p.ICloudPath)
+		if len(p.Exclude) > 0 {
+			fmt.Fprintf(a.io.Out, "  except: %s\n", strings.Join(p.Exclude, ", "))
+		}
 		fmt.Fprintln(a.io.Err, "  listing both sides (large iCloud folders take a while; progress every 10 s)...")
 		rep, err := runner.SyncPair(ctx, p.ID, p.LocalPath, p.ICloudPath, s.sess)
 		if *dry {

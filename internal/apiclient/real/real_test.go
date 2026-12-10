@@ -161,7 +161,7 @@ func TestAppLibraryPathsAndRoundTrip(t *testing.T) {
 	srv.PutFile("/Obsidian/Vault/b.md", []byte("bee"), mt)
 
 	for _, root := range []string{"/Obsidian/Vault", "/iCloud~md~obsidian/Vault", "/iCloud~md~obsidian/Documents/Vault"} {
-		items, err := c.Walk(ctx(t), s, root)
+		items, err := c.Walk(ctx(t), s, root, nil)
 		if err != nil {
 			t.Fatalf("Walk(%s): %v", root, err)
 		}
@@ -240,7 +240,7 @@ func TestWalkStopsOnFolderLoop(t *testing.T) {
 	done := make(chan struct{})
 	var items []apiclient.Item
 	var err error
-	go func() { items, err = c.Walk(ctx(t), s, "/Obsidian/Vault"); close(done) }()
+	go func() { items, err = c.Walk(ctx(t), s, "/Obsidian/Vault", nil); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -252,6 +252,30 @@ func TestWalkStopsOnFolderLoop(t *testing.T) {
 	want := "/Obsidian/Vault/a,/Obsidian/Vault/a/b,/Obsidian/Vault/a/x.md,/Obsidian/Vault/a/b/y.md"
 	if got := names(items); got != want {
 		t.Fatalf("Walk = %s\nwant %s", got, want)
+	}
+}
+
+func TestWalkSkipsExcludedFolders(t *testing.T) {
+	srv, c := newPair(t, appletest.Options{})
+	s := login(t, c, "")
+	mt := time.Now()
+	srv.PutFile("/Obsidian/Vault/keep/x.md", []byte("x"), mt)
+	srv.PutFile("/Obsidian/Vault/Archive/deep/y.md", []byte("y"), mt)
+	var asked []string
+	items, err := c.Walk(ctx(t), s, "/Obsidian/Vault", func(rel string) bool {
+		asked = append(asked, rel)
+		return rel == "Archive"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := names(items); got != "/Obsidian/Vault/keep,/Obsidian/Vault/keep/x.md" {
+		t.Fatalf("Walk = %s", got)
+	}
+	for _, rel := range asked {
+		if strings.HasPrefix(rel, "Archive/") {
+			t.Fatalf("Walk descended into the skipped folder (asked about %s)", rel)
+		}
 	}
 }
 

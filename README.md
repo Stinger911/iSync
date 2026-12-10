@@ -17,9 +17,10 @@ on disk.
 
 - `isync login` — sign in with an Apple ID (trusted-device push or SMS 2FA).
 - `isync ls [icloud-path]` — browse iCloud Drive to find the folder you want.
-- `isync add <id> <local-dir> <icloud-path> [--include-hidden]` — register a folder pair.
+- `isync add <id> <local-dir> <icloud-path> [--include-hidden] [-e PATTERN]...` — register a folder pair.
+- `isync edit <id> [-e PATTERN]... [--remove-except PATTERN]... [--clear-except] [--include-hidden=true|false]` — change one.
 - `isync list` / `isync remove <id>` — manage pairs.
-- `isync sync [id] [--dry-run]` — run one pass now; `--dry-run` only shows the plan.
+- `isync sync [id] [--dry-run] [-e PATTERN]...` — run one pass now; `--dry-run` only shows the plan.
 - `isync status` — read the daemon's live status snapshot.
 - `isyncd` (or `isync daemon`) — background daemon (systemd `ExecStart` target)
   that watches local folders and polls iCloud adaptively.
@@ -111,6 +112,27 @@ isyncd
 Local changes sync after a 3-second quiet period; iCloud changes are picked up
 by polling (60 s baseline, 15 s after recent activity, 5 min when idle).
 
+### Excluding subfolders
+
+`-e PATTERN` / `--except PATTERN` (repeatable) leaves matching files and
+folders alone on **both** sides: they are not listed, uploaded, downloaded or
+deleted. Excluding a folder that was already synced deletes nothing; you can
+then remove your local copy without touching iCloud.
+
+- `Archive` — any file or folder named `Archive`, at any depth.
+- `Projects/old` or `/Archive` — only that path from the pair's root.
+- `*.tmp`, `Media/*.mov` — globs work within one path component.
+- A full local or iCloud path inside the pair is accepted and made relative.
+
+```bash
+isync add obsidian ~/Obsidian /iCloud~md~obsidian/Obsidian -e Attachments -e .trash
+isync edit obsidian -e "Archive/20*"           # add more later
+isync edit obsidian --remove-except Attachments
+isync sync obsidian -e Media --dry-run         # one-off, not saved
+```
+
+Restart the daemon after `isync edit` (`systemctl --user restart isyncd`).
+
 ## Configuration
 
 TOML file at `~/.config/isync/config.toml`:
@@ -130,6 +152,7 @@ icloud_path = "/Documents"
 local_path = "/home/user/iCloudDocuments"
 enabled = true
 include_hidden = false   # sync dot-files/dot-folders too
+exclude = ["Archive", "*.tmp"]   # see "Excluding subfolders"
 ```
 
 Settings not present in the file use built-in defaults.

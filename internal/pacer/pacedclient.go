@@ -166,15 +166,15 @@ func (c *pacedClient) Mkdir(ctx context.Context, session apiclient.Session, path
 
 // Walk lists a subtree, using the backend's batched Walk when it has one
 // and paced per-folder List calls otherwise.
-func (c *pacedClient) Walk(ctx context.Context, session apiclient.Session, root string) ([]apiclient.Item, error) {
+func (c *pacedClient) Walk(ctx context.Context, session apiclient.Session, root string, skip func(rel string) bool) ([]apiclient.Item, error) {
 	w, ok := c.underlying.(apiclient.Walker)
 	if !ok {
-		return apiclient.WalkByList(ctx, c, session, root)
+		return apiclient.WalkByList(ctx, c, session, root, skip)
 	}
 	var items []apiclient.Item
 	err := do(ctx, c.policy, func(ctx context.Context) error {
 		var err error
-		items, err = w.Walk(ctx, session, root)
+		items, err = w.Walk(ctx, session, root, skip)
 		return err
 	})
 	return items, err

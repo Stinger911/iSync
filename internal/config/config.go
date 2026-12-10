@@ -39,6 +39,10 @@ type Pair struct {
 	// IncludeHidden syncs dot-files and dot-folders (e.g. an Obsidian
 	// vault's .obsidian settings). Off by default.
 	IncludeHidden bool `toml:"include_hidden,omitempty"`
+	// Exclude lists paths left alone on both sides (isync --except).
+	// "name" matches at any depth, "a/b" or "/name" from the pair root;
+	// globs work per path component. See internal/exclude.
+	Exclude []string `toml:"exclude,omitempty"`
 	// RemotePath is a legacy duplicate of ICloudPath written by early
 	// versions; it is read but no longer written.
 	RemotePath string `toml:"remote_path,omitempty"`

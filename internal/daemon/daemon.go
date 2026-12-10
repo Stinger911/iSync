@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/Stinger911/iSync/internal/apiclient/real"
 	"github.com/Stinger911/iSync/internal/auth"
 	"github.com/Stinger911/iSync/internal/config"
+	"github.com/Stinger911/iSync/internal/exclude"
 	"github.com/Stinger911/iSync/internal/ipc"
 	"github.com/Stinger911/iSync/internal/pacer"
 	"github.com/Stinger911/iSync/internal/poller"
@@ -63,6 +65,7 @@ type Daemon struct {
 	credMtime time.Time
 	lastSweep time.Time
 	pairs     map[string]*pairRun
+	excludes  map[string]*exclude.Matcher
 }
 
 // New builds a Daemon from the loaded config and stored session.
@@ -117,17 +120,18 @@ func New(cfg config.Config, session apiclient.Session, opts Options) (*Daemon, e
 
 	sig := poller.NewActivitySignal()
 	d := &Daemon{
-		cfg:     cfg,
-		client:  client,
-		store:   opts.Store,
-		state:   state,
-		trash:   trash.New(opts.TrashPath, time.Duration(cfg.Daemon.TrashRetentionDays)*24*time.Hour),
-		watcher: watcher.NewManager(opts.Debounce),
-		sig:     sig,
-		status:  ipc.NewStatusStore(opts.StatusPath),
-		logf:    logf,
-		session: session,
-		pairs:   map[string]*pairRun{},
+		cfg:      cfg,
+		client:   client,
+		store:    opts.Store,
+		state:    state,
+		trash:    trash.New(opts.TrashPath, time.Duration(cfg.Daemon.TrashRetentionDays)*24*time.Hour),
+		watcher:  watcher.NewManager(opts.Debounce),
+		sig:      sig,
+		status:   ipc.NewStatusStore(opts.StatusPath),
+		logf:     logf,
+		session:  session,
+		pairs:    map[string]*pairRun{},
+		excludes: map[string]*exclude.Matcher{},
 	}
 	if opts.Store != nil {
 		d.credMtime = opts.Store.ModTime()
@@ -135,6 +139,12 @@ func New(cfg config.Config, session apiclient.Session, opts Options) (*Daemon, e
 	for _, p := range cfg.Pairs {
 		if p.Enabled {
 			d.pairs[p.ID] = &pairRun{}
+			m, err := exclude.New(p.Exclude)
+			if err != nil {
+				_ = state.Close()
+				return nil, fmt.Errorf("pair %s: %w", p.ID, err)
+			}
+			d.excludes[p.ID] = m
 		}
 	}
 	d.poller = poller.New(poller.Strategy{
@@ -157,6 +167,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 			continue
 		}
 		if _, err := d.watcher.Add(p.ID, p.LocalPath, func(id string, paths []string) {
+			if ex := d.excludes[id]; !ex.Empty() {
+				relevant := false
+				for _, rel := range paths {
+					if !ex.Match(filepath.ToSlash(rel)) {
+						relevant = true
+						break
+					}
+				}
+				if !relevant {
+					return // only excluded files changed
+				}
+			}
 			d.sig.Notify()
 			go d.syncOne(ctx, id)
 		}); err != nil {
@@ -324,6 +346,7 @@ func (d *Daemon) runPass(ctx context.Context, id string, pr *pairRun) {
 
 	runner := syncengine.NewRunner(d.client, d.state, d.trash, int64(d.cfg.Daemon.MaxFileSize),
 		syncengine.WithIncludeHidden(p.IncludeHidden),
+		syncengine.WithExclude(d.excludes[id]),
 		syncengine.WithLogger(func(f string, a ...any) { d.logf("["+id+"] "+f, a...) }))
 	rep, err := runner.SyncPair(ctx, p.ID, p.LocalPath, p.ICloudPath, d.currentSession())
 	if ctx.Err() != nil {

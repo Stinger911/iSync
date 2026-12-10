@@ -13,6 +13,7 @@ import (
 
 	"github.com/Stinger911/iSync/internal/apiclient"
 	"github.com/Stinger911/iSync/internal/apiclient/fake"
+	"github.com/Stinger911/iSync/internal/exclude"
 	"github.com/Stinger911/iSync/internal/stateindex"
 	"github.com/Stinger911/iSync/internal/trash"
 )
@@ -436,6 +437,74 @@ func TestRunnerHiddenFilesAreOptIn(t *testing.T) {
 	if got, _ := h.readRemote(".obsidian/app.json"); got != "{}" {
 		t.Fatalf("hidden file not synced with include_hidden: %q", got)
 	}
+}
+
+func mustExclude(t *testing.T, patterns ...string) *exclude.Matcher {
+	t.Helper()
+	m, err := exclude.New(patterns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestRunnerExcludedPathsAreLeftAloneOnBothSides(t *testing.T) {
+	h := newHarness(t, WithExclude(mustExclude(t, "Archive", "/Big", "*.tmp")))
+	h.writeLocal("Archive/old.md", "old", base)
+	h.writeLocal("notes/a.md", "a", base)
+	h.writeLocal("notes/cache/x.tmp", "tmp", base)
+	h.writeRemote("Archive/remote-only.md", "r", base)
+	h.writeRemote("Big/huge.bin", "huge", base)
+	h.writeRemote("notes/r.md", "r", base)
+	h.writeRemote("notes/Big/kept.md", "k", base) // "/Big" is anchored
+
+	rep := h.sync()
+	if rep.Uploaded != 1 || rep.Downloaded != 2 {
+		t.Fatalf("report = %s, planned %v", rep, rep.Planned)
+	}
+	if _, ok := h.readRemote("Archive/old.md"); ok {
+		t.Error("excluded local file was uploaded")
+	}
+	if _, ok := h.readRemote("notes/cache/x.tmp"); ok {
+		t.Error("excluded *.tmp was uploaded")
+	}
+	for _, rel := range []string{"Archive/remote-only.md", "Big/huge.bin"} {
+		if _, ok := h.readLocal(rel); ok {
+			t.Errorf("excluded remote file %s was downloaded", rel)
+		}
+	}
+	if got, _ := h.readLocal("notes/Big/kept.md"); got != "k" {
+		t.Error("anchored /Big also excluded notes/Big")
+	}
+	if got, _ := h.readRemote("Archive/remote-only.md"); got != "r" {
+		t.Error("excluded remote file was touched")
+	}
+	h.assertQuiet()
+}
+
+func TestRunnerExcludingSyncedFolderDeletesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.writeLocal("Archive/a.md", "a", base)
+	h.writeLocal("Archive/b.md", "b", base)
+	h.writeLocal("Archive/c.md", "c", base)
+	h.writeLocal("keep.md", "k", base)
+	h.sync()
+
+	// Free local space: exclude the folder, then remove the local copy.
+	if err := os.RemoveAll(filepath.Join(h.local, "Archive")); err != nil {
+		t.Fatal(err)
+	}
+	h.opts = []Option{WithExclude(mustExclude(t, "Archive"))}
+	rep := h.sync()
+	if rep.Changes() != 0 {
+		t.Fatalf("excluded folder caused changes: %s %v", rep, rep.Planned)
+	}
+	for _, rel := range []string{"Archive/a.md", "Archive/b.md", "Archive/c.md"} {
+		if _, ok := h.readRemote(rel); !ok {
+			t.Fatalf("%s deleted in iCloud although excluded", rel)
+		}
+	}
+	h.assertQuiet()
 }
 
 func TestRunnerContinuesPastPerFileErrors(t *testing.T) {

@@ -11,6 +11,7 @@ package apiclient
 import (
 	"context"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -89,8 +90,19 @@ type Client interface {
 // Walker is implemented by clients that can list a whole subtree more
 // efficiently than one List call per folder. Walk returns every
 // descendant of root (not root itself), with paths spelled under root.
+// When skip is non-nil, folders for which skip(path relative to root)
+// is true are neither returned nor listed.
 type Walker interface {
-	Walk(ctx context.Context, session Session, root string) ([]Item, error)
+	Walk(ctx context.Context, session Session, root string, skip func(rel string) bool) ([]Item, error)
+}
+
+// RelTo returns p relative to root ("" if p is root or outside it).
+func RelTo(root, p string) string {
+	prefix := strings.TrimSuffix(root, "/") + "/"
+	if !strings.HasPrefix(p, prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(p, prefix)
 }
 
 // Refresher is implemented by clients that can renew a stored session

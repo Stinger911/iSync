@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/Stinger911/iSync/internal/exclude"
 )
 
 // Load reads and validates the config file at path, merging any absent
@@ -97,6 +99,9 @@ func (c Config) Validate() error {
 		}
 		if !filepath.IsAbs(p.LocalPath) {
 			return fmt.Errorf("pair %q: local_path must be absolute, got %q", p.ID, p.LocalPath)
+		}
+		if _, err := exclude.New(p.Exclude); err != nil {
+			return fmt.Errorf("pair %q: %w", p.ID, err)
 		}
 	}
 

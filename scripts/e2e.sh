@@ -86,7 +86,8 @@ grep -q 'Obsidian/' <<<"$("$ISYNC" ls /)" || fail "ls / does not show the Obsidi
 grep -q 'Welcome.md' <<<"$("$ISYNC" ls /iCloud~md~obsidian/Obsidian)" || fail "ls of the vault"
 
 log "isync add + dry run"
-"$ISYNC" add vault "$VAULT" /iCloud~md~obsidian/Obsidian --include-hidden
+remote_put /Obsidian/Obsidian/Private/secret.md 'not for this machine' 1764576000
+"$ISYNC" add vault "$VAULT" /iCloud~md~obsidian/Obsidian --include-hidden -e Private
 "$ISYNC" sync --dry-run | tee "$W/dry.txt"
 grep -q 'would download' "$W/dry.txt" || fail "dry run planned no downloads"
 [[ ! -e "$VAULT/Welcome.md" ]] || fail "dry run wrote files"
@@ -114,6 +115,7 @@ wait_for "Welcome.md downloaded" local_is "$VAULT/Welcome.md" '# Welcome'
 wait_for "daily note downloaded" local_is "$VAULT/Daily/2026-12-01.md" 'day one'
 wait_for ".obsidian downloaded" local_is "$VAULT/.obsidian/app.json" '{}'
 [[ "$(stat -c %Y "$VAULT/Welcome.md")" == 1764576000 ]] || fail "mtime not preserved on download"
+[[ ! -e "$VAULT/Private" ]] || fail "excluded folder was downloaded"
 
 log "local edit and new file go up"
 echo 'edited on Linux' >"$VAULT/Welcome.md"
@@ -121,7 +123,7 @@ echo 'new note' >"$VAULT/Linux.md"
 wait_for "edit uploaded" remote_is /Obsidian/Obsidian/Welcome.md 'edited on Linux'
 wait_for "new file uploaded" remote_is /Obsidian/Obsidian/Linux.md 'new note'
 names="$(curl -fsS "$BASE/_test/names?path=/Obsidian/Obsidian" | tr '\n' ' ')"
-[[ "$names" == ".obsidian Daily Linux.md Welcome.md" ]] || fail "unexpected remote listing (duplicate?): $names"
+[[ "$names" == ".obsidian Daily Linux.md Private Welcome.md" ]] || fail "unexpected remote listing (duplicate?): $names"
 
 log "iCloud edit comes down (polling)"
 remote_put /Obsidian/Obsidian/Daily/2026-12-01.md 'edited on iPhone'

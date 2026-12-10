@@ -289,7 +289,7 @@ func (c *Client) List(ctx context.Context, session apiclient.Session, p string) 
 
 // Walk implements apiclient.Walker with breadth-first, batched folder
 // lookups: one request per walkBatch folders instead of one per folder.
-func (c *Client) Walk(ctx context.Context, session apiclient.Session, root string) ([]apiclient.Item, error) {
+func (c *Client) Walk(ctx context.Context, session apiclient.Session, root string, skip func(rel string) bool) ([]apiclient.Item, error) {
 	st, err := c.ready(ctx, session)
 	if err != nil {
 		return nil, err
@@ -351,6 +351,9 @@ func (c *Client) Walk(ctx context.Context, session apiclient.Session, root strin
 					continue
 				}
 				if k.isFolder() {
+					if skip != nil && skip(apiclient.RelTo(root, kp)) {
+						continue
+					}
 					if seen[k.DrivewsID] {
 						c.logf("warning: iCloud listed folder %s more than once (loop?); skipping the repeat", kp)
 						continue
