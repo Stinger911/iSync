@@ -261,7 +261,7 @@ func (a *app) open(ctx context.Context) (*session, error) {
 	s := &session{store: store, who: who}
 	s.client = real.New(
 		real.WithSessionHook(func(ns apiclient.Session) { _ = store.Remember(ns) }),
-		real.WithLogger(func(f string, args ...any) { fmt.Fprintf(a.io.Err, f+"\n", args...) }),
+		real.WithLogger(func(f string, args ...any) { fmt.Fprintf(a.io.Err, "  "+f+"\n", args...) }),
 	)
 	s.sess, err = s.client.Refresh(ctx, sess)
 	if err != nil {
@@ -270,7 +270,10 @@ func (a *app) open(ctx context.Context) (*session, error) {
 		}
 		return nil, err
 	}
-	s.paced = pacer.Wrap(s.client, pacer.Policy{Pacer: pacer.New(pacer.Config{}), Limiter: pacer.NewLimiter(config.DefaultMaxConcurrentXfers)})
+	s.paced = pacer.Wrap(s.client, pacer.Policy{
+		Pacer: pacer.New(pacer.Config{}), Limiter: pacer.NewLimiter(config.DefaultMaxConcurrentXfers),
+		Logf: func(f string, args ...any) { fmt.Fprintf(a.io.Err, "  "+f+"\n", args...) },
+	})
 	return s, nil
 }
 
@@ -663,6 +666,7 @@ func (a *app) sync(ctx context.Context, args []string) error {
 			syncengine.WithDryRun(*dry), syncengine.WithAllowMassDelete(*mass), syncengine.WithIncludeHidden(p.IncludeHidden),
 			syncengine.WithLogger(func(f string, args ...any) { fmt.Fprintf(a.io.Out, "  "+f+"\n", args...) }))
 		fmt.Fprintf(a.io.Out, "%s: %s <-> iCloud Drive %s\n", p.ID, p.LocalPath, p.ICloudPath)
+		fmt.Fprintln(a.io.Err, "  listing both sides (large iCloud folders take a while; progress every 10 s)...")
 		rep, err := runner.SyncPair(ctx, p.ID, p.LocalPath, p.ICloudPath, s.sess)
 		if *dry {
 			a.printPlan(rep)

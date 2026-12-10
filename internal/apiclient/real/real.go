@@ -25,6 +25,9 @@ import (
 	"github.com/Stinger911/iSync/internal/apiclient"
 )
 
+// apiCallTimeout bounds one JSON API request (not file transfers).
+var apiCallTimeout = 2 * time.Minute
+
 const (
 	authEndpoint  = "https://idmsa.apple.com/appleauth/auth"
 	homeEndpoint  = "https://www.icloud.com"
@@ -425,6 +428,14 @@ func (c *Client) do(ctx context.Context, st *state, req request) (*http.Response
 		}
 		body = bytes.NewReader(raw)
 	}
+	if _, streamed := req.body.(io.Reader); !streamed {
+		// API calls (not uploads) should answer quickly; a stalled
+		// connection must not hold a sync for the client's 30-minute
+		// transfer timeout.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, apiCallTimeout)
+		defer cancel()
+	}
 	hr, err := http.NewRequestWithContext(ctx, req.method, req.url, body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("apiclient/real: building request: %w", err)
@@ -446,11 +457,22 @@ func (c *Client) do(ctx context.Context, st *state, req request) (*http.Response
 	}
 	debug := os.Getenv("ISYNC_DEBUG_HTTP") != ""
 	if debug {
-		fmt.Fprintf(os.Stderr, "[isync] -> %s %s\n", req.method, redactURL(req.url))
+		detail := ""
+		if ids, ok := req.body.([]map[string]any); ok {
+			detail = fmt.Sprintf(" (%d folders)", len(ids))
+		}
+		fmt.Fprintf(os.Stderr, "[isync] -> %s %s%s\n", req.method, redactURL(req.url), detail)
 	}
+	started := time.Now()
 
 	resp, err := c.http.Do(hr)
 	if err != nil {
+		if debug {
+			fmt.Fprintf(os.Stderr, "[isync] <- error after %v: %v\n", time.Since(started).Round(time.Millisecond), err)
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, fmt.Errorf("%w: no answer from %s within %v", apiclient.ErrTransient, redactURL(req.url), apiCallTimeout)
+		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
@@ -463,7 +485,7 @@ func (c *Client) do(ctx context.Context, st *state, req request) (*http.Response
 	}
 	if debug {
 		// Never log cookie values or tokens: only counts and sizes.
-		fmt.Fprintf(os.Stderr, "[isync] <- %d %s (%d bytes, %d cookies set)\n", resp.StatusCode, redactURL(req.url), len(data), len(resp.Cookies()))
+		fmt.Fprintf(os.Stderr, "[isync] <- %d %s (%d bytes, %d cookies set, %v)\n", resp.StatusCode, redactURL(req.url), len(data), len(resp.Cookies()), time.Since(started).Round(time.Millisecond))
 	}
 
 	if !req.noCookie {

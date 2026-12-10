@@ -305,8 +305,20 @@ func (c *Client) Walk(ctx context.Context, session apiclient.Session, root strin
 	}
 	var out []apiclient.Item
 	queue := []entry{{root, top}}
+	// Guard against Apple returning a folder inside its own subtree
+	// (or the same folder under two names): each folder is listed once.
+	seen := map[string]bool{top.DrivewsID: true}
+	folders, files := 0, 0
+	lastReport := time.Now()
 	first := true
 	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if time.Since(lastReport) > 10*time.Second {
+			lastReport = time.Now()
+			c.logf("listing iCloud Drive %s: %d folders, %d files so far; %d folders queued (at %s)", root, folders, files, len(queue), queue[0].path)
+		}
 		n := len(queue)
 		if n > walkBatch {
 			n = walkBatch
@@ -334,6 +346,23 @@ func (c *Client) Walk(ctx context.Context, session apiclient.Session, root strin
 			}
 			for _, k := range full.Items {
 				kp := path.Join(e.path, k.fullName())
+				if k.fullName() == "" || k.fullName() == "." || k.fullName() == ".." || strings.Contains(k.fullName(), "/") {
+					c.logf("warning: skipping an item with an unusable name %q in %s", k.fullName(), e.path)
+					continue
+				}
+				if k.isFolder() {
+					if seen[k.DrivewsID] {
+						c.logf("warning: iCloud listed folder %s more than once (loop?); skipping the repeat", kp)
+						continue
+					}
+					seen[k.DrivewsID] = true
+					if strings.Count(kp, "/") > 256 {
+						return nil, fmt.Errorf("apiclient/real: folder nesting deeper than 256 levels at %s", kp)
+					}
+					folders++
+				} else {
+					files++
+				}
 				out = append(out, k.item(kp))
 				if k.isFolder() {
 					c.remember(kp, k)

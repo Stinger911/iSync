@@ -111,6 +111,7 @@ func New(cfg config.Config, session apiclient.Session, opts Options) (*Daemon, e
 		client = pacer.Wrap(rc, pacer.Policy{
 			Pacer:   pacer.New(pacer.Config{}),
 			Limiter: pacer.NewLimiter(cfg.Daemon.MaxConcurrentXfers),
+			Logf:    logf,
 		})
 	}
 

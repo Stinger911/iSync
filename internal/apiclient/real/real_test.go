@@ -229,6 +229,32 @@ func TestAppLibraryPathsAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWalkStopsOnFolderLoop(t *testing.T) {
+	srv, c := newPair(t, appletest.Options{})
+	s := login(t, c, "")
+	mt := time.Now()
+	srv.PutFile("/Obsidian/Vault/a/x.md", []byte("x"), mt)
+	srv.PutFile("/Obsidian/Vault/a/b/y.md", []byte("y"), mt)
+	srv.LinkFolder("/Obsidian/Vault/a", "/Obsidian/Vault/a/b") // a/b contains a again
+
+	done := make(chan struct{})
+	var items []apiclient.Item
+	var err error
+	go func() { items, err = c.Walk(ctx(t), s, "/Obsidian/Vault"); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Walk did not terminate on a folder loop")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "/Obsidian/Vault/a,/Obsidian/Vault/a/b,/Obsidian/Vault/a/x.md,/Obsidian/Vault/a/b/y.md"
+	if got := names(items); got != want {
+		t.Fatalf("Walk = %s\nwant %s", got, want)
+	}
+}
+
 func TestEmptyFileRoundTrip(t *testing.T) {
 	srv, c := newPair(t, appletest.Options{})
 	s := login(t, c, "")

@@ -16,6 +16,8 @@ type Policy struct {
 	Pacer       *Pacer
 	Limiter     *Limiter
 	MaxAttempts int // total attempts per call, including the first; default 5.
+	// Logf, if set, reports retries so a slow pass is explained.
+	Logf func(format string, args ...any)
 }
 
 // Wrap returns an apiclient.Client that applies policy around every call
@@ -69,6 +71,10 @@ func do(ctx context.Context, p Policy, fn func(ctx context.Context) error) error
 		}
 
 		lastErr = err
+
+		if p.Logf != nil && attempt+1 < p.MaxAttempts && (errors.Is(err, apiclient.ErrRateLimited) || errors.Is(err, apiclient.ErrTransient)) {
+			p.Logf("retrying (attempt %d of %d) after: %v", attempt+2, p.MaxAttempts, err)
+		}
 
 		switch {
 		case errors.Is(err, apiclient.ErrRateLimited):

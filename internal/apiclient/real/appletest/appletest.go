@@ -81,6 +81,7 @@ type Server struct {
 	uploads      map[string][]byte
 	contentURLs  map[string]string // token -> drivewsid
 	seq          int
+	links        map[string][]string // extra children by parent drivewsid (LinkFolder)
 	PushRequests int
 	SMSRequests  int
 }
@@ -273,6 +274,22 @@ func (s *Server) addFileLocked(parent *node, name string, content []byte, mtime 
 	return n
 }
 
+// LinkFolder makes the folder at target also appear as a child of the
+// folder at into, so listings can contain a loop (as seen with some real
+// iCloud trees).
+func (s *Server) LinkFolder(target, into string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, in := s.lookup(target), s.lookup(into)
+	if t == nil || in == nil {
+		panic("appletest: LinkFolder: no such folder")
+	}
+	if s.links == nil {
+		s.links = map[string][]string{}
+	}
+	s.links[in.drivewsid] = append(s.links[in.drivewsid], t.drivewsid)
+}
+
 func (s *Server) newEtag() string {
 	s.seq++
 	return fmt.Sprintf("%x::%x", s.seq, s.seq+1)
@@ -295,6 +312,11 @@ func (s *Server) nodeJSON(n *node, withItems bool) map[string]any {
 		var kids []*node
 		for _, c := range s.nodes {
 			if c.parent == n.drivewsid {
+				kids = append(kids, c)
+			}
+		}
+		for _, id := range s.links[n.drivewsid] {
+			if c, ok := s.nodes[id]; ok {
 				kids = append(kids, c)
 			}
 		}
