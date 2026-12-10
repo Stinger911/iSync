@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -33,6 +35,9 @@ type Store struct {
 // Open opens (creating if necessary) the state database at path. Callers
 // must call Close when done. See plan.md Phase 4.
 func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("stateindex: creating state dir: %w", err)
+	}
 	db, err := bolt.Open(path, 0o600, nil)
 	if err != nil {
 		return nil, fmt.Errorf("stateindex: opening %s: %w", path, err)

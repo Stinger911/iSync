@@ -20,16 +20,17 @@ type srpChallenge struct {
 }
 
 func (c *Client) authStart(ctx context.Context, st *state) error {
+	stateID := "auth-" + st.ClientID
 	q := url.Values{
-		"frame_id":      {"auth-" + st.ClientID},
+		"frame_id":      {stateID},
 		"language":      {"en_US"},
 		"skVersion":     {"7"},
-		"iframeId":      {"auth-" + st.ClientID},
-		"client_id":     {st.ClientID},
+		"iframeId":      {stateID},
+		"client_id":     {appleWidgetKey},
 		"redirect_uri":  {homeEndpoint},
 		"response_type": {"code"},
 		"response_mode": {"web_message"},
-		"state":         {"auth-" + st.ClientID},
+		"state":         {stateID},
 		"authVersion":   {"latest"},
 	}
 	resp, _, err := c.doRequest(ctx, st, http.MethodGet, c.authRoot+"/authorize/signin?"+q.Encode(), nil, authHeaders(st))

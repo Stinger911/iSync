@@ -62,7 +62,7 @@ func TestAuthenticateUsesSRPFlowAndPersistsEndpoints(t *testing.T) {
 	if st.AppleID != "user@example.com" || st.SessionToken != "session-token" || st.ServiceRoot != "https://drive.example.test" || st.DocumentRoot != "https://docs.example.test" {
 		t.Errorf("persisted state = %#v; expected normalized ID, session token, and Drive endpoints", st)
 	}
-	want := []string{"GET /authorize/signin", "POST /federate", "POST /signin/init", "POST /signin/complete", "POST /accountLogin"}
+	want := []string{"GET /authorize/signin", "POST /signin/init", "POST /signin/complete", "POST /accountLogin"}
 	if len(steps) != len(want) {
 		t.Fatalf("request count = %d, want %d; steps=%v", len(steps), len(want), steps)
 	}

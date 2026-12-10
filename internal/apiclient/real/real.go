@@ -25,11 +25,16 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httputil"
+	"net/url"
+	"os"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Stinger911/iSync/internal/apiclient"
+	"github.com/Stinger911/iSync/internal/apiclient/real/hashcash"
 )
 
 const (
@@ -38,6 +43,19 @@ const (
 	setupEndpoint = "https://setup.icloud.com/setup/ws/1"
 
 	driveServiceID = "com.apple.CloudDocs"
+	nodeRoot       = "root"
+	nodeTrash      = "TRASH_ROOT"
+
+	// appleWidgetKey is the fixed public widget key used by icloud.com web
+	// sign-in, observed in pyicloud and other third-party clients.
+	appleWidgetKey = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
+)
+
+// clientBuildNumber and clientMasteringNumber are the query parameters
+// Apple's drivews/docws endpoints require. Values observed in pyicloud.
+const (
+	clientBuildNumber     = "2534Project66"
+	clientMasteringNumber = "2534B22"
 )
 
 // Client is the real apiclient.Client implementation. The zero value is
@@ -71,22 +89,27 @@ var _ apiclient.Client = (*Client)(nil)
 // authenticated session, persisted (via internal/credstore, as opaque
 // bytes) in apiclient.Session.Raw.
 type state struct {
-	AppleID        string `json:"apple_id"`
-	ClientID       string `json:"client_id"`
-	SessionID      string `json:"session_id,omitempty"`
-	SCNT           string `json:"scnt,omitempty"`
-	SessionToken   string `json:"session_token,omitempty"`
-	TrustToken     string `json:"trust_token,omitempty"`
-	AccountCountry string `json:"account_country,omitempty"`
-	DSID           string `json:"dsid,omitempty"`
-	ServiceRoot    string `json:"service_root,omitempty"`  // drivews base URL
-	DocumentRoot   string `json:"document_root,omitempty"` // docws base URL
+	AppleID        string            `json:"apple_id"`
+	ClientID       string            `json:"client_id"`
+	SessionID      string            `json:"session_id,omitempty"`
+	SCNT           string            `json:"scnt,omitempty"`
+	SessionToken   string            `json:"session_token,omitempty"`
+	TrustToken     string            `json:"trust_token,omitempty"`
+	AccountCountry string            `json:"account_country,omitempty"`
+	DSID           string            `json:"dsid,omitempty"`
+	AuthAttributes string            `json:"auth_attributes,omitempty"`
+	HCBits         string            `json:"hc_bits,omitempty"`
+	HCChallenge    string            `json:"hc_challenge,omitempty"`
+	HC             string            `json:"hc,omitempty"`
+	Cookies        map[string]string `json:"cookies,omitempty"`
+	ServiceRoot    string            `json:"service_root,omitempty"`  // drivews base URL
+	DocumentRoot   string            `json:"document_root,omitempty"` // docws base URL
 }
 
 func newClientID() string {
-	b := make([]byte, 8)
+	b := make([]byte, 16)
 	_, _ = rand.Read(b)
-	return "auth-" + hex.EncodeToString(b)
+	return hex.EncodeToString(b)
 }
 
 func loadState(session apiclient.Session) (*state, error) {
@@ -108,7 +131,75 @@ func (st *state) toSession() apiclient.Session {
 // doRequest issues an HTTP request, captures Apple's session-state
 // response headers into st (mirroring pyicloud's HEADER_DATA mechanism),
 // and maps common status codes to apiclient's typed errors.
+// setCookies populates the HTTP client's cookie jar with the session's
+// stored cookies. Apple requires several X-APPLE-* webauth cookies when
+// calling drivews/docws endpoints; without them requests return HTTP 421.
+func (c *Client) setCookies(st *state) error {
+	if len(st.Cookies) == 0 {
+		return nil
+	}
+	jar := c.httpClient.Jar
+	if jar == nil {
+		return nil
+	}
+	for host := range map[string]struct{}{
+		".icloud.com":        {},
+		".icloud.com.cn":     {},
+		"icloud.com":         {},
+		"www.icloud.com":     {},
+		"idmsa.apple.com":    {},
+		"idmsa.apple.com.cn": {},
+	} {
+		u := &url.URL{Scheme: "https", Host: host, Path: "/"}
+		for name, value := range st.Cookies {
+			jar.SetCookies(u, []*http.Cookie{{Name: name, Value: value, Path: "/", Domain: host, Secure: true, HttpOnly: true}})
+		}
+		// Apple expects an X-APPLE-WEBAUTH-TOKEN cookie for drivews requests.
+		// Derive it from X-APPLE-WEBAUTH-VALIDATE if present.
+		if validate, ok := st.Cookies["X-APPLE-WEBAUTH-VALIDATE"]; ok && validate != "" {
+			if token := extractWebAuthToken(validate); token != "" {
+				jar.SetCookies(u, []*http.Cookie{{Name: "X-APPLE-WEBAUTH-TOKEN", Value: token, Path: "/", Domain: host, Secure: true, HttpOnly: true}})
+			}
+		}
+	}
+	return nil
+}
+
+var webAuthTokenRe = regexp.MustCompile(`\bt=([^:]+)`)
+
+func extractWebAuthToken(validate string) string {
+	validate = strings.Trim(validate, "\"'")
+	// Some Apple sessions require the full X-APPLE-WEBAUTH-VALIDATE value
+	// (without the leading v=1:t= wrapper) rather than just the t= token.
+	if strings.HasPrefix(validate, "v=1:t=") {
+		return strings.TrimPrefix(validate, "v=1:t=")
+	}
+	if strings.HasPrefix(validate, "v=2:t=") {
+		return strings.TrimPrefix(validate, "v=2:t=")
+	}
+	m := webAuthTokenRe.FindStringSubmatch(validate)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+// driveParams returns the query-string parameters Apple expects on drivews
+// and docws requests.
+func driveParams(clientID string) string {
+	if clientID == "" {
+		clientID = "isync-client"
+	}
+	return url.Values{
+		"clientBuildNumber":     {clientBuildNumber},
+		"clientMasteringNumber": {clientMasteringNumber},
+		"clientId":              {clientID},
+	}.Encode()
+}
+
 func (c *Client) doRequest(ctx context.Context, st *state, method, url string, body []byte, extraHeaders map[string]string) (*http.Response, []byte, error) {
+	_ = c.setCookies(st)
+
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -120,6 +211,7 @@ func (c *Client) doRequest(ctx context.Context, st *state, method, url string, b
 	}
 
 	req.Header.Set("Accept", "*/*")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -135,6 +227,10 @@ func (c *Client) doRequest(ctx context.Context, st *state, method, url string, b
 		req.Header.Set(k, v)
 	}
 
+	if os.Getenv("ISYNC_DEBUG_AUTH") != "" {
+		debugLogRequest(req, body)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", apiclient.ErrTransient, err)
@@ -144,6 +240,10 @@ func (c *Client) doRequest(ctx context.Context, st *state, method, url string, b
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return resp, nil, fmt.Errorf("apiclient/real: reading response: %w", err)
+	}
+
+	if os.Getenv("ISYNC_DEBUG_AUTH") != "" {
+		debugLogResponse(resp, respBody)
 	}
 
 	// Capture session-state-bearing response headers, as pyicloud's
@@ -163,12 +263,21 @@ func (c *Client) doRequest(ctx context.Context, st *state, method, url string, b
 	if v := resp.Header.Get("X-Apple-ID-Account-Country"); v != "" {
 		st.AccountCountry = v
 	}
+	if v := resp.Header.Get("X-Apple-Auth-Attributes"); v != "" {
+		st.AuthAttributes = v
+	}
+	if v := resp.Header.Get("X-Apple-Hc-Bits"); v != "" {
+		st.HCBits = v
+	}
+	if v := resp.Header.Get("X-Apple-Hc-Challenge"); v != "" {
+		st.HCChallenge = v
+	}
 
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests:
 		return resp, respBody, apiclient.ErrRateLimited
 	case 421, 450, 500, 502, 503, 504:
-		return resp, respBody, apiclient.ErrTransient
+		return resp, respBody, fmt.Errorf("%w: %s returned HTTP %d", apiclient.ErrTransient, url, resp.StatusCode)
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return resp, respBody, apiclient.ErrInvalidCredentials
 	case http.StatusNotFound:
@@ -180,20 +289,79 @@ func (c *Client) doRequest(ctx context.Context, st *state, method, url string, b
 
 func authHeaders(st *state) map[string]string {
 	stateID := "auth-" + st.ClientID
-	return map[string]string{
-		"X-Apple-OAuth-Client-Id":          st.ClientID,
+	h := map[string]string{
+		"X-Apple-OAuth-Client-Id":          appleWidgetKey,
 		"X-Apple-OAuth-Client-Type":        "firstPartyAuth",
 		"X-Apple-OAuth-Redirect-URI":       homeEndpoint,
 		"X-Apple-OAuth-Require-Grant-Code": "true",
 		"X-Apple-OAuth-Response-Mode":      "web_message",
 		"X-Apple-OAuth-Response-Type":      "code",
 		"X-Apple-OAuth-State":              stateID,
-		"X-Apple-Widget-Key":               st.ClientID,
+		"X-Apple-Widget-Key":               appleWidgetKey,
 		"X-Apple-Frame-Id":                 stateID,
 		"X-Requested-With":                 "XMLHttpRequest",
 		"X-Apple-Mandate-Security-Upgrade": "0",
 		"X-Apple-I-Require-UE":             "true",
+		"X-Apple-FD-Client-Info":           fdClientInfo(),
+		"Referer":                          "https://idmsa.apple.com",
 	}
+	if st.AuthAttributes != "" {
+		h["X-Apple-Auth-Attributes"] = st.AuthAttributes
+	}
+	if st.HCBits != "" && st.HCChallenge != "" {
+		hc, err := hashcash.SolveForHeader(st.HCBits, st.HCChallenge)
+		if err == nil {
+			h["X-Apple-HC"] = hc
+		}
+	}
+	return h
+}
+
+// fdClientInfo returns the X-Apple-FD-Client-Info header used by current
+// icloud.com web sign-in. It mirrors pyicloud 2.3+.
+func fdClientInfo() string {
+	info := map[string]string{
+		"U": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15",
+		"L": "en-US",
+		"Z": "GMT+00:00",
+		"V": "1.1",
+		"F": "",
+	}
+	raw, _ := json.Marshal(info)
+	return string(raw)
+}
+
+func debugLogRequest(req *http.Request, body []byte) {
+	dump, _ := httputil.DumpRequestOut(req, false)
+	fmt.Fprintf(os.Stderr, "[isync debug] REQUEST %s %s\n%s", req.Method, req.URL, string(dump))
+	if body != nil {
+		fmt.Fprintf(os.Stderr, "[isync debug] REQUEST BODY: %s\n", redactJSON(body))
+	}
+}
+
+func debugLogResponse(resp *http.Response, body []byte) {
+	fmt.Fprintf(os.Stderr, "[isync debug] RESPONSE status=%d headers=%+v\n", resp.StatusCode, resp.Header)
+	if len(body) > 0 {
+		limit := len(body)
+		if limit > 2048 {
+			limit = 2048
+		}
+		fmt.Fprintf(os.Stderr, "[isync debug] RESPONSE BODY: %s\n", string(body[:limit]))
+	}
+}
+
+func redactJSON(body []byte) string {
+	var v map[string]any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return "<non-JSON body>"
+	}
+	for _, k := range []string{"password", "m1", "m2", "a"} {
+		if _, ok := v[k]; ok {
+			v[k] = "<redacted>"
+		}
+	}
+	out, _ := json.Marshal(v)
+	return string(out)
 }
 
 // Authenticate implements the current Apple web authentication flow: browser
@@ -203,9 +371,6 @@ func authHeaders(st *state) map[string]string {
 func (c *Client) Authenticate(ctx context.Context, appleID, password string) (apiclient.Session, *apiclient.TwoFactorChallenge, error) {
 	st := &state{AppleID: strings.ToLower(appleID), ClientID: newClientID()}
 	if err := c.authStart(ctx, st); err != nil {
-		return apiclient.Session{}, nil, err
-	}
-	if err := c.authFederate(ctx, st); err != nil {
 		return apiclient.Session{}, nil, err
 	}
 
@@ -376,6 +541,9 @@ func (n driveNode) modifiedTime() time.Time {
 }
 
 func (c *Client) getNodeData(ctx context.Context, st *state, docwsid string) (driveNode, error) {
+	if docwsid == "" {
+		docwsid = nodeRoot
+	}
 	reqBody, err := json.Marshal([]map[string]any{
 		{"drivewsid": fmt.Sprintf("FOLDER::%s::%s", driveServiceID, docwsid), "partialData": false},
 	})
@@ -383,7 +551,8 @@ func (c *Client) getNodeData(ctx context.Context, st *state, docwsid string) (dr
 		return driveNode{}, fmt.Errorf("apiclient/real: encoding retrieveItemDetailsInFolders request: %w", err)
 	}
 
-	_, respBody, err := c.doRequest(ctx, st, http.MethodPost, st.ServiceRoot+"/retrieveItemDetailsInFolders", reqBody, nil)
+	endpoint := st.ServiceRoot + "/retrieveItemDetailsInFolders?" + driveParams(st.ClientID)
+	_, respBody, err := c.doRequest(ctx, st, http.MethodPost, endpoint, reqBody, nil)
 	if err != nil {
 		return driveNode{}, fmt.Errorf("apiclient/real: retrieveItemDetailsInFolders: %w", err)
 	}

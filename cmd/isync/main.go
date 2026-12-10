@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -404,7 +405,23 @@ func loadSession() (apiclient.Session, error) {
 		return apiclient.Session{}, err
 	}
 	if raw, ok := creds.Extra["session"]; ok && raw != "" {
-		return apiclient.Session{Raw: []byte(raw)}, nil
+		// Merge stored cookies into the session state so the real Apple client
+		// can set them on its cookie jar for drivews/docws requests.
+		var state map[string]any
+		if err := json.Unmarshal([]byte(raw), &state); err != nil {
+			return apiclient.Session{}, fmt.Errorf("decoding stored session: %w", err)
+		}
+		if cookiesRaw, ok := creds.Extra["cookies"]; ok && cookiesRaw != "" {
+			var cookies map[string]any
+			if err := json.Unmarshal([]byte(cookiesRaw), &cookies); err == nil {
+				state["cookies"] = cookies
+			}
+		}
+		merged, err := json.Marshal(state)
+		if err != nil {
+			return apiclient.Session{}, fmt.Errorf("re-encoding session: %w", err)
+		}
+		return apiclient.Session{Raw: merged}, nil
 	}
 
 	// Fall back to password login using stored credentials.
@@ -434,6 +451,9 @@ func prompt(r *bufio.Reader, text string) string {
 }
 
 func promptSecret(text string) string {
+	if env := os.Getenv("ISYNC_MASTER_PASSPHRASE"); env != "" {
+		return env
+	}
 	fmt.Print(text)
 	b, err := term.ReadPassword(int(os.Stdin.Fd()))
 	if err != nil {

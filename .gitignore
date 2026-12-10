@@ -13,3 +13,6 @@ config.toml
 
 # Go
 /vendor/
+
+# Debug output may contain live Apple session cookies
+*.log
