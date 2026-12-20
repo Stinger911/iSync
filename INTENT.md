@@ -23,7 +23,9 @@ local directories on Linux:
   and exposes a CLI for one-off syncs, status checks, login/auth setup, and
   folder-pair management.
 - Conflicts (same file changed on both sides between sync passes) are
-  resolved automatically using **last-write-wins by modification timestamp**.
+  resolved automatically: the newer version (by modification timestamp)
+  keeps the name and the other is **kept as a conflict copy** next to it,
+  so edits from several writers (people and agents) are never dropped.
 - Authenticates to iCloud using the same reverse-engineered private web API
   approach used by projects like `pyicloud` / rclone's `iclouddrive` backend,
   including interactive Apple ID two-factor authentication on first login.

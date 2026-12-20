@@ -15,7 +15,7 @@
 | FR-3 | For each registered folder pair, iSync performs full two-way sync: a file created/modified/deleted on either side is propagated to the other. |
 | FR-4 | Local changes are detected via filesystem events (inotify/`fsnotify`); remote (iCloud) changes are detected via adaptive-interval polling. |
 | FR-5 | Before transferring, iSync determines whether a file actually changed using a cheap size+mtime check, falling back to a content hash comparison only when that check is ambiguous — avoiding redundant transfers. |
-| FR-6 | When the same file was modified on both sides between sync passes, iSync resolves the conflict automatically using last-write-wins by modification timestamp; no file is silently lost — see FR-7. |
+| FR-6 | When the same file was modified on both sides between sync passes, iSync resolves the conflict automatically: the version with the newer modification timestamp keeps the file name, and the other version is kept beside it on both sides as a conflict copy, `Name (conflict, <device or iCloud>, YYYY-MM-DD HH-MM).ext`. No file is silently lost. |
 | FR-7 | Every delete iSync performs (either direction) moves the file into a local trash directory instead of unlinking it, retained for a configurable period (default 30 days) with periodic cleanup. This is in addition to, not a replacement for, iCloud's own "Recently Deleted" retention. |
 | FR-8 | Files above a configurable max-size threshold (default ~10 GiB) are never attempted; they are skipped and clearly surfaced (status/log/notification). |
 | FR-9 | Transient transfer errors are retried with bounded exponential backoff; persistent/size-related failures are not retried indefinitely. |
@@ -104,7 +104,7 @@
 - Central diffing/decision logic, shared regardless of which side (local watcher or remote poller) triggered the check.
 - For a given path: compare state-index record (last-known local mtime/size/hash, last-known remote etag/modified-date) against current local and remote observations.
   - If only one side changed since last sync → propagate that change.
-  - If both sides changed → conflict → apply last-write-wins by timestamp, loser's prior content preserved via the normal delete-to-trash path.
+  - If both sides changed → conflict → the newer version (by timestamp) keeps the name; the other is saved as a conflict copy next to it and synced to both sides. If both sides hold identical content, nothing is copied.
   - If a delete is detected on one side → propagate delete-with-trash to the other side (FR-7).
 - Emits transfer jobs (upload/download/delete) to a bounded worker pool (concurrency cap, FR-10).
 - Skips/flags files over the max-size threshold before ever attempting a transfer (FR-8).

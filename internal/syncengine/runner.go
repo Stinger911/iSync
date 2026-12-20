@@ -53,6 +53,8 @@ type Runner struct {
 	includeHidden   bool
 	exclude         *exclude.Matcher
 	logf            func(string, ...any)
+	device          string
+	now             func() time.Time
 }
 
 // Option configures a Runner.
@@ -79,6 +81,10 @@ func WithExclude(m *exclude.Matcher) Option { return func(r *Runner) { r.exclude
 // WithLogger receives one line per applied action.
 func WithLogger(fn func(string, ...any)) Option { return func(r *Runner) { r.logf = fn } }
 
+// WithDeviceName names this machine in conflict copies of local versions
+// (default: the short hostname).
+func WithDeviceName(name string) Option { return func(r *Runner) { r.device = name } }
+
 // NewRunner returns a Runner. maxFileSize <= 0 disables the size gate.
 func NewRunner(client Client, state *stateindex.Store, trash Trash, maxFileSize int64, opts ...Option) *Runner {
 	r := &Runner{
@@ -88,11 +94,26 @@ func NewRunner(client Client, state *stateindex.Store, trash Trash, maxFileSize 
 		maxFileSize: maxFileSize,
 		hasher:      hashFile,
 		logf:        func(string, ...any) {},
+		now:         time.Now,
 	}
 	for _, opt := range opts {
 		opt(r)
 	}
+	if r.device == "" {
+		r.device = shortHostname()
+	}
 	return r
+}
+
+func shortHostname() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "this computer"
+	}
+	if i := strings.IndexByte(h, '.'); i > 0 {
+		h = h[:i]
+	}
+	return h
 }
 
 // PathError is a failure confined to one path; the pass continues.
@@ -292,10 +313,16 @@ func (r *Runner) SyncPair(ctx context.Context, pairID, localRoot, remoteRoot str
 		return rep, fmt.Errorf("%w: %d of %d synced files would be deleted; if that is intended, run `isync sync --allow-mass-delete`", ErrMassDelete, deletes, trackedFiles)
 	}
 
+	// Names already in use on either side; conflict copies must not collide.
+	taken := make(map[string]bool, len(entries))
+	for p := range entries {
+		taken[p] = true
+	}
+
 	deletedRemote := map[string]bool{}
 	if !r.dryRun {
 		for _, pl := range plan {
-			if err := r.apply(ctx, pairID, localRoot, remoteRoot, session, pl.e, pl.d, &rep); err != nil {
+			if err := r.apply(ctx, pairID, localRoot, remoteRoot, session, pl.e, pl.d, taken, &rep); err != nil {
 				if fatal(ctx, err) {
 					return rep, err
 				}
@@ -429,17 +456,17 @@ func walkByList(ctx context.Context, c Client, session apiclient.Session, root s
 	return out, nil
 }
 
-func (r *Runner) apply(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, d Decision, rep *Report) error {
+func (r *Runner) apply(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, d Decision, taken map[string]bool, rep *Report) error {
 	p := e.path
 	switch d.Action {
 	case ActionUpload:
-		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, false, rep)
+		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, nil, rep)
 	case ActionConflictLocalWins:
-		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, true, rep)
+		return r.upload(ctx, pairID, localRoot, remoteRoot, session, e, taken, rep)
 	case ActionDownload:
-		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, false, rep)
+		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, nil, rep)
 	case ActionConflictRemoteWins:
-		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, true, rep)
+		return r.download(ctx, pairID, localRoot, remoteRoot, session, e, taken, rep)
 	case ActionDeleteLocal:
 		if _, err := r.trash.Move(p, r.localPath(localRoot, p)); err != nil && !os.IsNotExist(err) {
 			return err
@@ -473,7 +500,10 @@ func (r *Runner) apply(ctx context.Context, pairID, localRoot, remoteRoot string
 	}
 }
 
-func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, conflict bool, rep *Report) error {
+// upload sends the local file to iCloud. A non-nil taken means this resolves
+// a conflict in favour of the local version: the iCloud version is first
+// saved next to it as a conflict copy (see keepConflictCopy).
+func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, taken map[string]bool, rep *Report) error {
 	p := e.path
 	localPath := r.localPath(localRoot, p)
 	f, err := os.Open(localPath)
@@ -490,13 +520,7 @@ func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot strin
 		return nil
 	}
 
-	if conflict && e.remote.Exists {
-		// Keep the losing iCloud version recoverable in the local trash.
-		if err := r.stashRemote(ctx, session, remoteRoot, p, localPath); err != nil {
-			return fmt.Errorf("saving the iCloud version before overwriting it: %w", err)
-		}
-	}
-
+	conflict := taken != nil
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return err
@@ -504,6 +528,17 @@ func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot strin
 	hash := hex.EncodeToString(h.Sum(nil))
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
+	}
+
+	copyRel := ""
+	if conflict && e.remote.Exists {
+		// Save the losing iCloud version as a conflict copy before
+		// overwriting it, unless both sides hold the same content.
+		copyRel, err = r.saveRemoteAsCopy(ctx, session, remoteRoot, localRoot, e, hash, taken)
+		if err != nil {
+			return fmt.Errorf("saving the iCloud version before overwriting it: %w", err)
+		}
+		conflict = copyRel != ""
 	}
 	mtime := fi.ModTime().UTC().Truncate(time.Second)
 
@@ -525,43 +560,115 @@ func (r *Runner) upload(ctx context.Context, pairID, localRoot, remoteRoot strin
 	if remoteMod.IsZero() {
 		remoteMod = mtime
 	}
-	if conflict {
-		rep.Conflicts++
-	}
 	rep.Uploaded++
 	r.logf("uploaded: %s", p)
-	return r.state.Put(pairID, p, stateindex.Record{
+	if err := r.state.Put(pairID, p, stateindex.Record{
 		LocalModified: mtime, LocalSize: fi.Size(), LocalHash: hash,
 		RemoteModified: remoteMod, RemoteETag: item.ETag, LastSyncedAt: time.Now(),
-	})
+	}); err != nil {
+		return err
+	}
+	if conflict {
+		rep.Conflicts++
+		r.logf("conflict: %s changed on both sides; kept this computer's version, the iCloud version is in %s", p, copyRel)
+		return r.uploadCopy(ctx, pairID, localRoot, remoteRoot, session, copyRel, rep)
+	}
+	return nil
 }
 
-// stashRemote downloads the iCloud copy of p into the local trash.
-func (r *Runner) stashRemote(ctx context.Context, session apiclient.Session, remoteRoot, p, localPath string) error {
-	rc, err := r.client.Fetch(ctx, session, r.remotePath(remoteRoot, p))
+// saveRemoteAsCopy fetches the iCloud version of e into a new local conflict
+// copy next to it and returns the copy's relative path, or "" when the iCloud
+// content equals localHash (no real conflict, nothing to keep).
+func (r *Runner) saveRemoteAsCopy(ctx context.Context, session apiclient.Session, remoteRoot, localRoot string, e *entry, localHash string, taken map[string]bool) (string, error) {
+	localPath := r.localPath(localRoot, e.path)
+	rc, err := r.client.Fetch(ctx, session, r.remotePath(remoteRoot, e.path))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer rc.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(localPath), "."+filepath.Base(localPath)+".*.isync.tmp")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := io.Copy(tmp, rc); err != nil {
+	defer os.Remove(tmpName) // no-op after a successful rename
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), rc); err != nil {
 		tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", err
 	}
-	ext := path.Ext(p)
-	_, err = r.trash.Move(strings.TrimSuffix(p, ext)+" (iCloud version)"+ext, tmpName)
-	return err
+	if hex.EncodeToString(h.Sum(nil)) == localHash {
+		return "", nil
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return "", err
+	}
+	copyRel := r.conflictName(e.path, "iCloud", e.remote.Modified, localRoot, taken)
+	if err := os.Rename(tmpName, r.localPath(localRoot, copyRel)); err != nil {
+		return "", err
+	}
+	if !e.remote.Modified.IsZero() {
+		_ = os.Chtimes(r.localPath(localRoot, copyRel), e.remote.Modified, e.remote.Modified)
+	}
+	return copyRel, nil
 }
 
-func (r *Runner) download(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, conflict bool, rep *Report) error {
+// conflictName returns a free sibling name for a conflict copy of rel, e.g.
+// "notes/Plan (conflict, iCloud, 2026-12-20 18-56).md". side names where the
+// losing version came from; modified is that version's modification time.
+func (r *Runner) conflictName(rel, side string, modified time.Time, localRoot string, taken map[string]bool) string {
+	if modified.IsZero() {
+		modified = r.now()
+	}
+	dir, name := path.Split(rel)
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	if stem == "" { // ".gitignore" and the like: no extension to keep
+		stem, ext = name, ""
+	}
+	label := fmt.Sprintf("conflict, %s, %s", side, modified.Local().Format("2006-01-02 15-04"))
+	for i := 1; ; i++ {
+		suffix := label
+		if i > 1 {
+			suffix = fmt.Sprintf("%s, %d", label, i)
+		}
+		cand := dir + stem + " (" + suffix + ")" + ext
+		if taken[cand] {
+			continue
+		}
+		if _, err := os.Lstat(r.localPath(localRoot, cand)); err == nil {
+			continue
+		}
+		taken[cand] = true
+		return cand
+	}
+}
+
+// uploadCopy sends a freshly made conflict copy to iCloud so both sides end
+// up with it. If that fails the copy stays local and the next pass uploads
+// it as a new file, so the error is reported for the copy only.
+func (r *Runner) uploadCopy(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, copyRel string, rep *Report) error {
+	fi, err := os.Stat(r.localPath(localRoot, copyRel))
+	if err == nil {
+		ce := &entry{path: copyRel, local: Observation{Exists: true, Modified: fi.ModTime().UTC().Truncate(time.Second), Size: fi.Size()}}
+		err = r.upload(ctx, pairID, localRoot, remoteRoot, session, ce, nil, rep)
+	}
+	if err != nil {
+		if fatal(ctx, err) {
+			return err
+		}
+		rep.Errors = append(rep.Errors, PathError{copyRel, err})
+	}
+	return nil
+}
+
+// download fetches the iCloud file. A non-nil taken means this resolves a
+// conflict in favour of the iCloud version: the local version is first
+// renamed to a conflict copy next to it (and uploaded afterwards).
+func (r *Runner) download(ctx context.Context, pairID, localRoot, remoteRoot string, session apiclient.Session, e *entry, taken map[string]bool, rep *Report) error {
 	p := e.path
 	localPath := r.localPath(localRoot, p)
 	if r.maxFileSize > 0 && e.remote.Size > r.maxFileSize {
@@ -603,15 +710,27 @@ func (r *Runner) download(ctx context.Context, pairID, localRoot, remoteRoot str
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		return err
 	}
-	if conflict {
-		if _, err := os.Lstat(localPath); err == nil {
-			// Keep the losing local version recoverable.
-			if _, err := r.trash.Move(p, localPath); err != nil {
+	remoteHash := hex.EncodeToString(h.Sum(nil))
+	copyRel := ""
+	if taken != nil {
+		if fi, err := os.Lstat(localPath); err == nil {
+			localHash, err := r.hasher(localPath)
+			if err != nil {
 				return err
+			}
+			if localHash != remoteHash {
+				// Keep the losing local version as a conflict copy.
+				copyRel = r.conflictName(p, r.device, fi.ModTime(), localRoot, taken)
+				if err := os.Rename(localPath, r.localPath(localRoot, copyRel)); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if err := os.Rename(tmpName, localPath); err != nil {
+		if copyRel != "" {
+			_ = os.Rename(r.localPath(localRoot, copyRel), localPath) // put the local version back
+		}
 		return err
 	}
 	if !e.remote.Modified.IsZero() {
@@ -621,15 +740,20 @@ func (r *Runner) download(ctx context.Context, pairID, localRoot, remoteRoot str
 	if err != nil {
 		return err
 	}
-	if conflict {
-		rep.Conflicts++
-	}
 	rep.Downloaded++
 	r.logf("downloaded: %s", p)
-	return r.state.Put(pairID, p, stateindex.Record{
-		LocalModified: fi.ModTime().UTC().Truncate(time.Second), LocalSize: fi.Size(), LocalHash: hex.EncodeToString(h.Sum(nil)),
+	if err := r.state.Put(pairID, p, stateindex.Record{
+		LocalModified: fi.ModTime().UTC().Truncate(time.Second), LocalSize: fi.Size(), LocalHash: remoteHash,
 		RemoteModified: e.remote.Modified, RemoteETag: e.remote.ETag, LastSyncedAt: time.Now(),
-	})
+	}); err != nil {
+		return err
+	}
+	if copyRel != "" {
+		rep.Conflicts++
+		r.logf("conflict: %s changed on both sides; kept the iCloud version, this computer's version is in %s", p, copyRel)
+		return r.uploadCopy(ctx, pairID, localRoot, remoteRoot, session, copyRel, rep)
+	}
+	return nil
 }
 
 // syncDirs reconciles folders after files: creates new ones on the other

@@ -30,13 +30,13 @@ const (
 	ActionDeleteRemote
 
 	// ActionConflictRemoteWins means both sides changed but the remote
-	// side has the newer modification time (last-write-wins): delete the
-	// local copy to trash and download the remote version.
+	// side has the newer modification time: the remote version keeps the
+	// name, the local version is kept beside it as a conflict copy.
 	ActionConflictRemoteWins
 
 	// ActionConflictLocalWins means both sides changed but the local
-	// side has the newer modification time (last-write-wins): upload the
-	// local version over the remote.
+	// side has the newer modification time: the local version keeps the
+	// name, the remote version is kept beside it as a conflict copy.
 	ActionConflictLocalWins
 
 	// ActionRecord means the content already matches; only the state
@@ -186,7 +186,8 @@ func Diff(prior Record, local, remote Observation, path string) (Decision, error
 		return decision(ActionDownload), nil
 	}
 
-	// Both changed: resolve last-write-wins by modification time.
+	// Both changed: the newer version keeps the name (the runner keeps the
+	// other one as a conflict copy).
 	switch {
 	case remote.Modified.After(local.Modified):
 		return decision(ActionConflictRemoteWins), nil

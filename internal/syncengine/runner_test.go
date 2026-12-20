@@ -240,42 +240,126 @@ func TestRunnerTouchWithoutChangeIsNotUploaded(t *testing.T) {
 	h.assertQuiet()
 }
 
-func TestRunnerConflictRemoteWinsKeepsLocalInTrash(t *testing.T) {
-	h := newHarness(t)
-	h.writeLocal("c.txt", "base", base)
+// conflictCopy is the name a conflict copy of rel gets for a version from side
+// modified at t (see Runner.conflictName).
+func conflictCopy(stem, ext, side string, t time.Time) string {
+	return stem + " (conflict, " + side + ", " + t.Local().Format("2006-01-02 15-04") + ")" + ext
+}
+
+func TestRunnerConflictRemoteWinsKeepsLocalAsConflictCopy(t *testing.T) {
+	h := newHarness(t, WithDeviceName("box"))
+	h.writeLocal("n/c.txt", "base", base)
 	h.sync()
-	h.writeLocal("c.txt", "local edit", tA)
-	h.writeRemote("c.txt", "remote edit", tB)
+	h.writeLocal("n/c.txt", "local edit", tA)
+	h.writeRemote("n/c.txt", "remote edit", tB)
 	rep := h.sync()
-	if rep.Conflicts != 1 || rep.Downloaded != 1 {
+	if rep.Conflicts != 1 || rep.Downloaded != 1 || rep.Uploaded != 1 {
 		t.Fatalf("report = %s", rep)
 	}
-	if got, _ := h.readLocal("c.txt"); got != "remote edit" {
-		t.Errorf("local = %q, want remote edit", got)
+	copyRel := "n/" + conflictCopy("c", ".txt", "box", tA)
+	for _, side := range []struct {
+		name string
+		read func(string) (string, bool)
+	}{{"local", h.readLocal}, {"iCloud", h.readRemote}} {
+		if got, _ := side.read("n/c.txt"); got != "remote edit" {
+			t.Errorf("%s c.txt = %q, want the newer iCloud edit", side.name, got)
+		}
+		if got, ok := side.read(copyRel); !ok || got != "local edit" {
+			t.Errorf("%s %s = %q (exists %v), want the older local edit", side.name, copyRel, got, ok)
+		}
 	}
-	if tr := h.trashFiles(); len(tr) != 1 || tr[0] != "c.txt=local edit" {
-		t.Errorf("trash = %v, want the losing local edit", tr)
+	fi, err := os.Stat(filepath.Join(h.local, filepath.FromSlash(copyRel)))
+	if err != nil || !fi.ModTime().Equal(tA) {
+		t.Errorf("conflict copy mtime = %v, want the local edit's %v (err %v)", fi.ModTime(), tA, err)
+	}
+	if tr := h.trashFiles(); len(tr) != 0 {
+		t.Errorf("trash = %v, want empty: the losing version is a conflict copy now", tr)
 	}
 	h.assertQuiet()
 }
 
-func TestRunnerConflictLocalWinsKeepsICloudVersionInTrash(t *testing.T) {
-	h := newHarness(t)
+func TestRunnerConflictLocalWinsKeepsICloudVersionAsConflictCopy(t *testing.T) {
+	h := newHarness(t, WithDeviceName("box"))
 	h.writeLocal("c.txt", "base", base)
 	h.sync()
 	h.writeRemote("c.txt", "remote edit", tA)
 	h.writeLocal("c.txt", "local edit", tB)
 	rep := h.sync()
-	if rep.Conflicts != 1 || rep.Uploaded != 1 {
-		t.Fatalf("report = %s", rep)
+	if rep.Conflicts != 1 || rep.Uploaded != 2 {
+		t.Fatalf("report = %s (want the local version and the conflict copy uploaded)", rep)
 	}
-	if got, _ := h.readRemote("c.txt"); got != "local edit" {
-		t.Errorf("remote = %q, want local edit", got)
+	copyRel := conflictCopy("c", ".txt", "iCloud", tA)
+	for _, side := range []struct {
+		name string
+		read func(string) (string, bool)
+	}{{"local", h.readLocal}, {"iCloud", h.readRemote}} {
+		if got, _ := side.read("c.txt"); got != "local edit" {
+			t.Errorf("%s c.txt = %q, want the newer local edit", side.name, got)
+		}
+		if got, ok := side.read(copyRel); !ok || got != "remote edit" {
+			t.Errorf("%s %s = %q (exists %v), want the older iCloud edit", side.name, copyRel, got, ok)
+		}
 	}
-	if tr := h.trashFiles(); len(tr) != 1 || tr[0] != "c (iCloud version).txt=remote edit" {
-		t.Errorf("trash = %v, want the losing iCloud version", tr)
+	if tr := h.trashFiles(); len(tr) != 0 {
+		t.Errorf("trash = %v, want empty", tr)
 	}
 	h.assertQuiet()
+}
+
+func TestRunnerSameEditOnBothSidesMakesNoConflictCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		localT, remoteT time.Time
+	}{{"remote newer", tA, tB}, {"local newer", tB, tA}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, WithDeviceName("box"))
+			h.writeLocal("s.md", "base", base)
+			h.sync()
+			h.writeLocal("s.md", "same edit", tc.localT)
+			h.writeRemote("s.md", "same edit", tc.remoteT)
+			rep := h.sync()
+			if rep.Conflicts != 0 {
+				t.Fatalf("report = %s, want no conflict for identical content", rep)
+			}
+			entries, _ := os.ReadDir(h.local)
+			if len(entries) != 1 {
+				t.Errorf("local files = %v, want only s.md", entries)
+			}
+			if got, _ := h.readRemote("s.md"); got != "same edit" {
+				t.Errorf("remote = %q", got)
+			}
+			h.assertQuiet()
+		})
+	}
+}
+
+func TestRunnerConflictCopyNamesNeverCollide(t *testing.T) {
+	h := newHarness(t, WithDeviceName("box"))
+	h.writeLocal(".gitignore", "base", base)
+	h.writeLocal("c.txt", "base", base)
+	h.sync()
+	// A file already holds the first candidate name, on the iCloud side only.
+	taken := conflictCopy("c", ".txt", "box", tA)
+	h.writeRemote(taken, "unrelated", base)
+	h.writeLocal("c.txt", "local edit", tA)
+	h.writeRemote("c.txt", "remote edit", tB)
+	h.writeLocal(".gitignore", "local ignore", tA)
+	h.writeRemote(".gitignore", "remote ignore", tB)
+	r, err := h.syncErr(WithIncludeHidden(true))
+	if err != nil || len(r.Errors) > 0 {
+		t.Fatalf("sync: %v %v", err, r.Errors)
+	}
+	if got, _ := h.readRemote(taken); got != "unrelated" {
+		t.Errorf("existing %s was overwritten: %q", taken, got)
+	}
+	second := strings.TrimSuffix(taken, ").txt") + ", 2).txt"
+	if got, _ := h.readLocal(second); got != "local edit" {
+		t.Errorf("%s = %q, want the local edit", second, got)
+	}
+	dot := ".gitignore (conflict, box, " + tA.Local().Format("2006-01-02 15-04") + ")"
+	if got, _ := h.readRemote(dot); got != "local ignore" {
+		t.Errorf("%s = %q, want the local .gitignore", dot, got)
+	}
 }
 
 func TestRunnerDeletesPropagateAndLandInTrash(t *testing.T) {

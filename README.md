@@ -34,8 +34,11 @@ Sync decisions:
   the deleted copy is moved to a local trash/quarantine directory, not unlinked.
 - A pass that would delete most of a pair's synced files is refused
   (`--allow-mass-delete` overrides it for a one-off `isync sync`).
-- Conflicts (both sides changed) resolve via last-write-wins by modification
-  timestamp; the losing version ends up in trash.
+- Conflicts (both sides changed) keep both versions: the newer one (by
+  modification time) keeps the name, the other is saved next to it on both
+  sides as `Name (conflict, <device or iCloud>, YYYY-MM-DD HH-MM).ext`, where
+  the device and time are those of the losing edit. Identical edits on both
+  sides are not a conflict.
 - Files above the configured max size (default 10 GiB) are skipped and flagged.
 - Dot-files and dot-folders are skipped unless the pair has `--include-hidden`
   (needed for an Obsidian vault's `.obsidian/` settings).
