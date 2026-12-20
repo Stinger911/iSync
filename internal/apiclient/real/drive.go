@@ -601,12 +601,10 @@ func (c *Client) Upload(ctx context.Context, session apiclient.Session, p string
 	}
 	var commit struct {
 		Results []struct {
-			Status struct {
-				ErrorMessage string `json:"error_message"`
-			} `json:"status"`
+			Status commitStatus `json:"status"`
 		} `json:"results"`
 	}
-	if json.Unmarshal(commitRaw, &commit) == nil && len(commit.Results) > 0 && commit.Results[0].Status.ErrorMessage != "" {
+	if json.Unmarshal(commitRaw, &commit) == nil && len(commit.Results) > 0 && commit.Results[0].Status.failed() {
 		return apiclient.Item{}, fmt.Errorf("apiclient/real: committing %s: %s", p, commit.Results[0].Status.ErrorMessage)
 	}
 
@@ -618,6 +616,25 @@ func (c *Client) Upload(ctx context.Context, session apiclient.Session, p string
 		}
 	}
 	return apiclient.Item{Path: p, Size: size, ModifiedTime: time.UnixMilli(ms).UTC()}, nil
+}
+
+// commitStatus is the per-document status in an update/documents reply.
+type commitStatus struct {
+	StatusCode   *int   `json:"status_code"`
+	ErrorMessage string `json:"error_message"`
+}
+
+// failed reports a rejected commit. Drive also fills error_message on
+// success ("OK", with status_code 0 or 2xx), so the message alone is not
+// an error.
+func (s commitStatus) failed() bool {
+	if s.ErrorMessage == "" || strings.EqualFold(s.ErrorMessage, "ok") {
+		return false
+	}
+	if s.StatusCode != nil && (*s.StatusCode == 0 || (*s.StatusCode >= 200 && *s.StatusCode < 300)) {
+		return false
+	}
+	return true
 }
 
 // trash moves node to iCloud Drive's Recently Deleted.
